@@ -178,6 +178,15 @@ class SimJob:
         self.A = None
         self.B = None
 
+    # [Written by Claude]
+    def release_inputs(self) -> None:
+        """Drops what only the solve and the post-processing need (the right hand sides and the
+        preconditioner data); the solve reports stay."""
+        self.b_vectors = None
+        self._precon = None
+        self.A = None
+        self.B = None
+
     def cleanup_data(self):
         if not self._stored:
             return

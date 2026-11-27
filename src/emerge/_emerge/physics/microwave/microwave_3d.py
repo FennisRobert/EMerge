@@ -1708,8 +1708,13 @@ class Microwave3D(GenericPhysics3D):
         multi_processing: bool,
         automatic_modal_analysis: bool,
         nthreads: int | None = None,
+        post_process: Callable | None = None,
     ) -> tuple[list[SimJob], list[tuple[np.ndarray, np.ndarray, np.ndarray]]]:
         """Shared assemble-then-solve loop used by run_sweep and run_scattered.
+
+        [Written by Claude] post_process (optional) is called as post_process(jobs, materials) with every
+        solved group. The group's right hand sides and material tensors are released right after it, so
+        that a long sweep holds only one group of them at a time; the returned material list is then empty.
 
         assemble_fn is a bound assembler method (assemble_freq_matrix or
         assemble_scattering_matrix), called as:
@@ -1775,8 +1780,27 @@ class Microwave3D(GenericPhysics3D):
                     jobs, parallel, multi_processing, n_workers, pool=pool, nthreads=nthreads
                 )
                 simulation_jobs.extend(group_results)
+                if post_process is not None:
+                    self._post_process_group(post_process, group_results, material_set)
 
         return simulation_jobs, material_set
+
+    # [Written by Claude]
+    @staticmethod
+    def _post_process_group(
+        post_process: Callable,
+        jobs: list[SimJob],
+        material_set: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    ) -> None:
+        """Post-processes one solved frequency group and releases what only the post-processing needed: the
+        right hand sides of its jobs (one vector per port) and its material tensors (432 bytes per
+        tetrahedron and frequency). Before, every frequency of a sweep kept them until the end of the sweep.
+        """
+        mats = material_set[-len(jobs):]
+        del material_set[-len(jobs):]
+        post_process(jobs, mats)
+        for job in jobs:
+            job.release_inputs()
 
     def _log_sim_reports(self) -> None:
         """Trace-logs every stored solve report. Shared tail of run_sweep /
@@ -2480,7 +2504,12 @@ class Microwave3D(GenericPhysics3D):
         logger.debug("Resolving material assingments.")
         self._generate_material_assignment()
 
-        simulation_jobs, material_set = self._run_frequency_domain(
+        # [Written by Claude] Each frequency group is post-processed as soon as it is solved (see
+        # _post_process_group), so a sweep no longer holds the right hand sides and material tensors of all
+        # its frequencies until the end.
+        # The port powers are computed for each group, from the port modes its frequencies were solved with.
+        conservation = _SweepConservation()
+        simulation_jobs, _ = self._run_frequency_domain(
             self.assembler.assemble_freq_matrix,
             parallel,
             n_workers,
@@ -2490,6 +2519,7 @@ class Microwave3D(GenericPhysics3D):
             multi_processing,
             automatic_modal_analysis,
             nthreads,
+            post_process=partial(self._post_process_sweep_group, conservation),
         )
 
         if _reset_solvers:
@@ -2501,9 +2531,23 @@ class Microwave3D(GenericPhysics3D):
             self.data.setreport(job.reports, freq=freq, **self._params)
         self._log_sim_reports()
 
-        self._post_process(simulation_jobs, material_set)
+        self._finish_post_process(conservation.not_conserved, conservation.margin)
         self._completed = True
         return self.data
+
+    # [Written by Claude]
+    def _post_process_sweep_group(
+        self,
+        conservation: "_SweepConservation",
+        jobs: list[SimJob],
+        materials: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    ) -> None:
+        """_post_process of one frequency group of _run_sweep. With settings.mw_sweep_fields off, the field
+        solutions of the group are dropped afterwards and only the S-parameters and port data are kept."""
+        fields = self._post_process(jobs, materials, finish=False, _conservation=conservation)
+        if not self._settings.mw_sweep_fields:
+            for fielddata in fields:
+                fielddata._fields = dict()
 
     def solve_cnosdd(
         self,
@@ -3249,8 +3293,14 @@ class Microwave3D(GenericPhysics3D):
         results: list[SimJob],
         materials: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
         excited_smat_indices: list[int | float] | None = None,
-    ):
+        finish: bool = True,
+        _conservation: "_SweepConservation | None" = None,
+    ) -> list:
         """Compute the S-parameters after Frequency sweep
+
+        [Written by Claude] finish and _conservation let _run_sweep post-process its frequency groups one
+        at a time: the closing check and log (_finish_post_process) run once at the end of the sweep.
+        Returns the new field data entries.
 
         Args:
             results (list[SimJob]): The set of simulation results
@@ -3276,6 +3326,7 @@ class Microwave3D(GenericPhysics3D):
 
         mesh = self.mesh
         matrix_indices = [smati for port, smati, modenr in self.bc.iter_port_modes()]
+        new_fields = []
 
         logger.info("Computing S-parameters")
 
@@ -3304,6 +3355,7 @@ class Microwave3D(GenericPhysics3D):
             scalardata.vars = self._params
 
             fielddata = self.data.field.new(freq=freq, **self._params)
+            new_fields.append(fielddata)
             fielddata.freq = freq
             fielddata._der = np.squeeze(er_scal)
             fielddata._dur = np.squeeze(ur_scal)
@@ -3424,6 +3476,14 @@ class Microwave3D(GenericPhysics3D):
             fielddata._Sp = scalardata.Sp.copy()
             job.clear_solutions()
 
+        if _conservation is not None:
+            _conservation.add(not_conserved, conserve_margin)
+        if finish:
+            self._finish_post_process(not_conserved, conserve_margin)
+        return new_fields
+
+    # [Written by Claude] The closing part of _post_process, split off so that _run_sweep runs it once.
+    def _finish_post_process(self, not_conserved: bool, conserve_margin: float) -> None:
         if not_conserved and conserve_margin > 0.01:
             _GlobalHandler.active().debugcollector.add_report(
                 f"S-parameters with an amplitude greater than 1.0 detected. ({20 * np.log10(conserve_margin):.2f}dB error. This could be due to a ModalPort with the wrong mode type.\n"
@@ -3605,3 +3665,18 @@ class Microwave3D(GenericPhysics3D):
         for bc in self.bc.get_conductors():
             tags.update(bc.tags)
         return FaceSelection(tags)
+
+
+# [Written by Claude]
+class _SweepConservation:
+    """The S-parameter power check of a sweep whose frequency groups are post-processed one at a time
+    (Microwave3D._run_sweep)."""
+
+    def __init__(self):
+        self.not_conserved = False
+        self.margin = 0.0
+
+    def add(self, not_conserved: bool, margin: float) -> None:
+        if not_conserved:
+            self.not_conserved = True
+            self.margin = margin

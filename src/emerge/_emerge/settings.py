@@ -48,6 +48,11 @@ class Settings:
         self.mw_recip_sp: bool = False
         # Explicitly enforce reciprocity on S-parameters.
 
+        # [Written by Claude]
+        self.mw_sweep_fields: bool = True
+        # Keep the field solution of every frequency of a sweep (run_sweep / run_sweep_distributed) in
+        # data.field. False keeps only the S-parameters and port data, for long sweeps of large models.
+
         self.sim_symmetry_limit: float = 0.02
         # Threshold for the symmetry handling of direct solvers. This ratio defines the maximum allowed
         # ratio between the highest Sparse matrix entry and the difference between any two items ij and ji:

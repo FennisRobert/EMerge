@@ -20,7 +20,8 @@
 Importing this module fails without the CUDA stack; solvers/__init__.py imports it in a try block."""
 from __future__ import annotations
 
-
+import glob
+import os
 import warnings
 from loguru import logger
 from packaging import version
@@ -162,6 +163,10 @@ class CuDSSInterface(metaclass=Singleton):
         self._PRES: int = 2
         self._COL_IDS = None
         self._csym: bool = True
+        self._GATHER = None
+        self._GATHER64 = None
+        self._A64 = None
+        self._threads: int | None = None
         self._initialized = False
         self._factorized: bool = False  # the first numeric phase after ANALYSIS must be FACTORIZATION
 
@@ -226,34 +231,52 @@ class CuDSSInterface(metaclass=Singleton):
                 self.VTYPE = FLOAT64
 
     def submit_matrix(self, A: csr_matrix):
-        """Sets the given csr_matrix as the matrix to be solved.
+        """Sets the given matrix (CSC or CSR) as the matrix to be solved.
+
+        A complex symmetric matrix goes to cuDSS as its lower triangle, factorized as LDL^T. For a matrix with the
+        pattern of the previous one (the next frequency of a sweep) only the values are copied to the GPU.
 
         Args:
-            A (csr_matrix): The csr_format matrix for the problem Ax=b
+            A (csr_matrix): The sparse matrix for the problem Ax=b
         """
         self.N = A.shape[0]
-
-        if self._csym:
-            self.MTYPE = cudss.MatrixType.GENERAL
-        else:
-            self.MTYPE = cudss.MatrixType.GENERAL
-        
-        if np.iscomplexobj(A):
-            self._COMP = True
-        else:
-            self._COMP = False
-        
+        self._COMP = bool(np.iscomplexobj(A))
         self.init_type()
+        if not self.same_pattern(A):
+            self._submit_pattern(A)
+        values = cp.asarray(A.data)
+        self._VAL = values[self._GATHER].astype(self.c_dtype)
+        if self._A64 is not None:
+            self._A64.data[...] = values[self._GATHER64]
 
-        self.A_cu = cpsparse.csr_matrix(A).astype(self.c_dtype)
+    def same_pattern(self, A) -> bool:
+        """Whether A has the sparsity pattern (and the precision and symmetry) of the submitted matrix."""
+        p = self.A_pattern
+        return (p is not None and p[:3] == (A.shape, self._PRES, self._csym)
+                and np.array_equal(p[3], A.indptr) and np.array_equal(p[4], A.indices))
 
-        self._INDPTR = cp.ascontiguousarray(self.A_cu.indptr.astype(cp.int32))
-        self._IND = cp.ascontiguousarray(self.A_cu.indices.astype(cp.int32))
-        self._VAL = cp.ascontiguousarray(self.A_cu.data)
-        self._NNZ = int(self._VAL.size)
-        self._ROW_START = self._INDPTR[:-1]
-        self._ROW_END = self._INDPTR[1:]
-        self._COL_IDS = self.A_cu.indices.astype(cp.int32)
+    def _submit_pattern(self, A):
+        """Puts the row pointers and column indices of the factorized matrix on the GPU, with the positions of its
+        values in A.data. In single precision also the full matrix in double precision, for the GMRES refinement."""
+        fmt = cpsparse.csc_matrix if A.format == "csc" else cpsparse.csr_matrix
+        # The values are the 1 based positions in A.data, so that no entry is an explicit zero
+        pos = fmt((cp.arange(1, A.nnz + 1, dtype=cp.float64), cp.asarray(A.indices), cp.asarray(A.indptr)),
+                  shape=A.shape).tocsr()
+        pos.sort_indices()
+        low = cpsparse.tril(pos, format="csr") if self._csym else pos
+        low.sort_indices()
+        self.MTYPE = cudss.MatrixType.SYMMETRIC if self._csym else cudss.MatrixType.GENERAL
+        self.MVIEW = cudss.MatrixViewType.LOWER if self._csym else cudss.MatrixViewType.FULL
+        self._GATHER = (low.data - 1).astype(cp.int64)
+        self._INDPTR = cp.ascontiguousarray(low.indptr.astype(cp.int32))
+        self._COL_IDS = cp.ascontiguousarray(low.indices.astype(cp.int32))
+        self._NNZ = int(low.nnz)
+        self._A64 = None
+        if self._PRES == 1:
+            self._GATHER64 = (pos.data - 1).astype(cp.int64)
+            dtype = cp.complex128 if self._COMP else cp.float64
+            self._A64 = cpsparse.csr_matrix((cp.empty(A.nnz, dtype=dtype), pos.indices, pos.indptr), shape=A.shape)
+        self.A_pattern = (A.shape, self._PRES, self._csym, A.indptr.copy(), A.indices.copy())
 
     def submit_vector(self, b: np.ndarray):
         """Submits the dense vector b to be solved.
@@ -274,6 +297,9 @@ class CuDSSInterface(metaclass=Singleton):
         cudss.matrix_set_values(self.A_cobj, _c_pointer(self._VAL))
         
     def _update_rhs_data(self):
+        for obj in (self.b_cobj, self.x_cobj):
+            if obj is not None:
+                cudss.matrix_destroy(obj)
         self.b_cobj = cudss.matrix_create_dn(self.N, 1, self.N, _c_pointer(self.b_cu),
                                     int(self.VTYPE), int(cudss.Layout.COL_MAJOR))
         self.x_cobj = cudss.matrix_create_dn(self.N, 1, self.N, _c_pointer(self.x_cu),
@@ -310,6 +336,12 @@ class CuDSSInterface(metaclass=Singleton):
         Returns:
             np.ndarray: The solved vector
         """
+        if self.A_cobj is not None:  # a new pattern: the analysis and factors of the old one go
+            for obj in (self.A_cobj, self.b_cobj, self.x_cobj):
+                cudss.matrix_destroy(obj)
+            self.b_cobj = self.x_cobj = None
+            cudss.data_destroy(self._handle, self._data)
+            self._data = cudss.data_create(self._handle)
         self.submit_matrix(A)
         self.submit_vector(np.zeros((A.shape[0],), dtype=np.complex128))
         self.create_solvec()
@@ -372,6 +404,114 @@ class CuDSSInterface(metaclass=Singleton):
         x_host = cp.asnumpy(self.x_cu).ravel()
         return x_host
 
+    def solve_device(self, v):
+        """x = A^-1 v with the current factors, for a double precision vector v on the GPU. In single precision v is
+        scaled to unit norm first, so that small residuals are solved as accurately as the right hand side."""
+        scale = float(cp.linalg.norm(v)) if self._PRES == 1 else 1.0
+        if scale == 0.0:
+            return cp.zeros_like(v)
+        self.submit_vector(v / scale)
+        self.create_solvec()
+        self._update_rhs_data()
+        cudss.execute(self._handle, cudss.Phase.SOLVE, self._config, self._data,
+                      self.A_cobj, self.x_cobj, self.b_cobj)
+        return self.x_cu.astype(v.dtype).ravel() * scale
+
+    def matvec(self, v):
+        """A @ v in double precision (single precision factors only)."""
+        return self._A64 @ v
+
+    def set_host_threads(self, nthreads: int | None) -> None:
+        """The CPU threads of the host side of the analysis (the reordering), through cuDSS's OpenMP threading
+        layer (libcudss_mtlayer_gomp, shipped with the nvidia-cudss wheel). Without that library this is a no-op."""
+        if (nthreads is None or nthreads == self._threads or not hasattr(cudss, "set_threading_layer")
+                or not hasattr(cudss.ConfigParam, "HOST_NTHREADS")):
+            return
+        if self._threads is None:
+            try:
+                import nvidia  # the namespace package of the CUDA wheels
+                libs = [hit for root in nvidia.__path__
+                        for hit in glob.glob(os.path.join(root, "**", "*cudss_mtlayer*"), recursive=True)]
+                cudss.set_threading_layer(self._handle, sorted(libs)[0])
+            except Exception as e:
+                logger.debug(f"cuDSS threading layer not loaded ({e}), the analysis stays single threaded.")
+                self._threads = 0
+                return
+        elif self._threads == 0:
+            return
+        param = cudss.ConfigParam.HOST_NTHREADS
+        value = np.array(nthreads, dtype=cudss.get_config_param_dtype(int(param)))
+        cudss.config_set(self._config, int(param), value.ctypes.data, value.nbytes)
+        self._threads = nthreads
+
+
+def gmres_refine(matvec, precon, b, rtol: float = 1e-8, restart: int = 50, maxiter: int = 300):
+    """Right preconditioned restarted GMRES in double precision, the single precision factors as preconditioner
+    (GMRES based iterative refinement, Carson & Higham, SIAM J. Sci. Comput. 2018). Plain iterative refinement
+    diverges on fine meshes, where the condition number approaches 1/eps of single precision; this does not.
+
+    Args:
+        matvec: x -> A @ x in double precision (GPU vectors)
+        precon: r -> M^-1 r with the single precision factors
+        b (cp.ndarray): The right hand side on the GPU
+        rtol (float): The relative residual ||b - A x|| / ||b|| to reach
+        restart (int): The Krylov basis size before a restart
+        maxiter (int): The maximum number of iterations
+
+    Returns:
+        tuple: (x, iterations, relative residual)
+    """
+    nb = float(cp.linalg.norm(b))
+    if nb == 0.0:
+        return cp.zeros_like(b), 0, 0.0
+    x = precon(b)
+    r = b - matvec(x)
+    beta = float(cp.linalg.norm(r))
+    its = 0
+    while beta / nb > rtol and its < maxiter:
+        m = min(restart, maxiter - its)
+        V = cp.empty((m + 1, b.shape[0]), dtype=b.dtype)
+        V[0] = r / beta
+        H = np.zeros((m + 1, m), dtype=np.complex128)
+        g = np.zeros(m + 1, dtype=np.complex128)
+        g[0] = beta
+        cs = np.zeros(m, dtype=np.complex128)
+        sn = np.zeros(m, dtype=np.complex128)
+        k_used = 0
+        for k in range(m):
+            w = matvec(precon(V[k]))
+            for _ in range(2):  # classical Gram-Schmidt, twice
+                h = (V[:k + 1] @ w.conj()).conj()
+                w -= h @ V[:k + 1]
+                H[:k + 1, k] += cp.asnumpy(h)
+            hn = float(cp.linalg.norm(w))
+            H[k + 1, k] = hn
+            if hn > 0.0:
+                V[k + 1] = w / hn
+            # Complex Givens rotations G = [[conj(c), conj(s)], [-s, c]], mapping (a, b) to (|(a, b)|, 0)
+            for i in range(k):
+                t = np.conj(cs[i]) * H[i, k] + np.conj(sn[i]) * H[i + 1, k]
+                H[i + 1, k] = -sn[i] * H[i, k] + cs[i] * H[i + 1, k]
+                H[i, k] = t
+            den = np.hypot(abs(H[k, k]), abs(H[k + 1, k]))
+            cs[k], sn[k] = (H[k, k] / den, H[k + 1, k] / den) if den > 0 else (1.0, 0.0)
+            H[k, k] = den
+            H[k + 1, k] = 0.0
+            g[k + 1] = -sn[k] * g[k]
+            g[k] = np.conj(cs[k]) * g[k]
+            its += 1
+            k_used = k + 1
+            if abs(g[k + 1]) / nb <= rtol or hn == 0.0:
+                break
+        y = np.linalg.solve(np.triu(H[:k_used, :k_used]), g[:k_used])
+        if not np.iscomplexobj(b):
+            y = y.real
+        x += precon(cp.asarray(y) @ V[:k_used])
+        del V
+        r = b - matvec(x)
+        beta = float(cp.linalg.norm(r))
+    return x, its, beta / nb
+
 
 from .solver_base import Solver, SolverType, SolveReport, _pfx
 
@@ -397,6 +537,10 @@ class SolverCuDSS(Solver):
         self.fact_numb: bool = False
         self._csym: bool = True
         self.precision: Literal['auto', 'single', 'double'] = 'auto'
+        self.refine_rtol: float | None = 1e-8
+        self.refine_maxiter: int = 300
+        self.refine_restart: int = 50
+        self.nthreads: int | None = None
 
     def set_precision(self, precision: Literal['auto', 'single', 'double'] = 'auto') -> None:
         """Sets the floating point precision of the cuDSS solve.
@@ -404,13 +548,34 @@ class SolverCuDSS(Solver):
         'auto' (default) checks the GPU: many consumer and workstation cards run double precision at
         only 1/32 or 1/64 of the single precision rate, in which case single precision is used and a
         warning is given. 'double' always uses double precision, 'single' always single precision.
-        Single precision is faster on such GPUs but less accurate for ill-conditioned problems.
+        Single precision is faster on such GPUs. Its solutions are refined to double precision accuracy with
+        GMRES (see set_refinement).
         """
         if precision not in ('auto', 'single', 'double'):
             raise ValueError(f"precision must be 'auto', 'single' or 'double', not {precision!r}")
         self.precision = precision
         if self._cudss is not None:
             self._cudss._PRES = self._choose_precision()
+
+    def set_refinement(self, rtol: float | None = 1e-8, maxiter: int = 300, restart: int = 50) -> SolverCuDSS:
+        """Sets the GMRES refinement of single precision solves: GMRES in double precision, with the single
+        precision factors as preconditioner, until ||b - A x|| / ||b|| < rtol.
+
+        Args:
+            rtol (float | None, optional): The relative residual to reach. None turns the refinement off (the bare
+                single precision solution). Defaults to 1e-8.
+            maxiter (int, optional): The maximum number of iterations per right hand side. Defaults to 300.
+            restart (int, optional): The Krylov basis size before a restart. Defaults to 50.
+        """
+        self.refine_rtol = rtol
+        self.refine_maxiter = int(maxiter)
+        self.refine_restart = int(restart)
+        return self
+
+    def set_nthreads(self, nthreads: int | None) -> SolverCuDSS:
+        """Sets the CPU threads of the host side of cuDSS's analysis (the reordering)."""
+        self.nthreads = nthreads
+        return self
 
     def _choose_precision(self) -> int:
         """Returns 1 (single) or 2 (double) for the CuDSS interface."""
@@ -426,7 +591,7 @@ class SolverCuDSS(Solver):
         if ratio is not None and ratio >= self.FP64_RATIO_THRESHOLD:
             logger.warning(
                 f"GPU '{name}' runs double precision at 1/{ratio} of single precision speed. cuDSS will use "
-                "single precision, which is faster but less accurate. To force double precision use "
+                "single precision, which is faster, and refine the solutions with GMRES. To force double precision use "
                 "model.get_solver(em.solvers.CuDSS).set_precision('double')."
             )
             return 1
@@ -455,7 +620,8 @@ class SolverCuDSS(Solver):
     def solve(self, A, b, precon, id: int = -1):
         logger.info(f"{_pfx(self.pre, id)} Calling cuDSS Solver")
 
-        if self.fact_symb is False:
+        self._cudss.set_host_threads(self.nthreads)
+        if self.fact_symb is False or not self._cudss.same_pattern(A):
             logger.trace(f"{_pfx(self.pre, id)} Starting from symbollic factorization.")
             x = self._cudss.symbolic(A)
             self.fact_symb = True
@@ -464,7 +630,19 @@ class SolverCuDSS(Solver):
         x = self._cudss.numeric(A)
         logger.trace(f"{_pfx(self.pre, id)} Solving linear system.")
         x = np.zeros_like(b)
+        refine = self._cudss._PRES == 1 and self.refine_rtol is not None
+        aux = {}
         for i in range(b.shape[1]):
-            x[:, i] = self._cudss.solve(b[:, i])
+            if refine:
+                bi = cp.asarray(b[:, i]).astype(cp.complex128 if self._cudss._COMP else cp.float64)
+                xi, its, res = gmres_refine(self._cudss.matvec, self._cudss.solve_device, bi, self.refine_rtol,
+                                            self.refine_restart, self.refine_maxiter)
+                x[:, i] = cp.asnumpy(xi)
+                aux[f"gmres_{i}"] = f"{its} iterations, residual {res:.1e}"
+                if res > self.refine_rtol:
+                    logger.warning(f"{_pfx(self.pre, id)} GMRES refinement stopped at a relative residual of "
+                                   f"{res:.1e} after {its} iterations. Consider set_precision('double').")
+            else:
+                x[:, i] = self._cudss.solve(b[:, i])
 
-        return x, SolveReport(solver=str(self), exit_code=0, aux={})
+        return x, SolveReport(solver=str(self), exit_code=0, aux=aux)

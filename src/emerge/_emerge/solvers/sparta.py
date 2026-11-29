@@ -19,6 +19,7 @@
 from __future__ import annotations
 import inspect
 import os
+import sys
 from typing import Literal
 import numpy as np
 from scipy.sparse import csc_matrix  # type: ignore
@@ -49,12 +50,20 @@ else:
         )
 
 # [Written by Claude] If SPARTA can use a Metal GPU (Apple silicon). Without one only its CPU path works.
+# SPARTA also reports a Vulkan device as a GPU ("Vulkan on <device>"), including the software rasterizer of a
+# machine without a GPU ("Vulkan on llvmpipe (...)"). A software device is not a GPU, and METAL tells the Apple GPU
+# apart from Vulkan devices, on which cuDSS is preferred when it is installed (see SolveRoutine._device_solver).
 GPU = False
+METAL = False
+_SOFTWARE_VULKAN = ("llvmpipe", "lavapipe", "swiftshader", "softpipe")
 if AVAILABLE:
     try:
-        GPU = bool(sparta.gpu_available())
+        _status = str(sparta.gpu_status()).lower() if hasattr(sparta, "gpu_status") else ""
+        GPU = bool(sparta.gpu_available()) and not any(s in _status for s in _SOFTWARE_VULKAN)
+        METAL = GPU and ("metal" in _status or (not _status and sys.platform == "darwin"))
     except Exception:
         GPU = False
+        METAL = False
 
 
 # [Written by Claude] SPARTA settings that EMerge sets itself, with what to use instead.
@@ -87,6 +96,7 @@ class SolverSparta(Solver):
 
     available = AVAILABLE
     gpu = GPU
+    metal = METAL
     requires = "SPARTA 0.2.0 or newer, installed from the latest release: https://github.com/FennisRobert/SPARTA/releases/latest"
 
     req_sorter = False

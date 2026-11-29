@@ -163,9 +163,14 @@ class SolveRoutine:
         """The GPU solver for the device and parallel mode, or None to pick a CPU solver."""
         if self.device == "CPU" or self.parallel == "MT":
             return None
-        candidates: list[type[Solver]] = [SolverSparta] if SolverSparta.gpu else []
+        # SPARTA first on the Apple GPU. On other GPUs (SPARTA's Vulkan path) cuDSS first when it is installed:
+        # "SPARTA on the Apple GPU, otherwise cuDSS on an NVIDIA GPU" (set_device).
+        sparta_first = SolverSparta.gpu and (SolverSparta.metal or not SolverCuDSS.available)
+        candidates: list[type[Solver]] = [SolverSparta] if sparta_first else []
         if self.parallel == "SI":
             candidates.append(SolverCuDSS)  # one cuDSS solver per process and GPU
+        if SolverSparta.gpu and not sparta_first:
+            candidates.append(SolverSparta)
         for cls in candidates:
             solver = self.solvers.get(cls)
             if solver is not None and not isinstance(solver, tuple(self.disabled_solver)):

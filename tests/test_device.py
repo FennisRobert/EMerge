@@ -73,6 +73,7 @@ def test_hybrid_without_sparta_gpu_warns(monkeypatch, warnings):
 @pytest.mark.parametrize("device", ["GPU", "HYBRID"])
 def test_gpu_devices_use_sparta(monkeypatch, warnings, device):
     monkeypatch.setattr(SolverSparta, "gpu", True)
+    monkeypatch.setattr(SolverSparta, "metal", True)
     routine = AutomaticRoutine()
     routine.set_device(device)
     assert not warnings
@@ -81,6 +82,28 @@ def test_gpu_devices_use_sparta(monkeypatch, warnings, device):
     # Back to the CPU path
     routine.set_device("CPU")
     assert solver.mode == "CPU"
+
+
+@needs_sparta
+def test_vulkan_gpu_prefers_cudss(monkeypatch):
+    # SPARTA on a Vulkan device (an NVIDIA GPU) and cuDSS installed: cuDSS, as set_device documents
+    monkeypatch.setattr(SolverSparta, "gpu", True)
+    monkeypatch.setattr(SolverSparta, "metal", False)
+    monkeypatch.setattr(SolverCuDSS, "available", True)
+    routine = AutomaticRoutine()
+    routine.set_device("GPU")
+    assert isinstance(pick(routine), SolverCuDSS)
+
+
+@needs_sparta
+def test_vulkan_gpu_without_cudss_uses_sparta(monkeypatch):
+    monkeypatch.setattr(SolverSparta, "gpu", True)
+    monkeypatch.setattr(SolverSparta, "metal", False)
+    monkeypatch.setattr(SolverCuDSS, "available", False)
+    routine = AutomaticRoutine()
+    routine.set_device("GPU")
+    solver = pick(routine)
+    assert isinstance(solver, SolverSparta) and solver.mode == "GPU"
 
 
 @needs_sparta

@@ -49,10 +49,16 @@ else:
         )
 
 # [Written by Claude] If SPARTA can use a Metal GPU (Apple silicon). Without one only its CPU path works.
+# gpu_available() is also true for a Vulkan device, including the software rasterizer of a machine without a GPU
+# ("Vulkan on llvmpipe (...)"). That is not a GPU. METAL tells the Apple GPU apart from Vulkan devices, on which
+# cuDSS is used first when it is installed (SolveRoutine._device_solver).
 GPU = False
+METAL = False
 if AVAILABLE:
     try:
-        GPU = bool(sparta.gpu_available())
+        _status = str(getattr(sparta, "gpu_status", lambda: "")()).lower()
+        GPU = bool(sparta.gpu_available()) and "llvmpipe" not in _status
+        METAL = GPU and "metal" in _status
     except Exception:
         GPU = False
 
@@ -87,6 +93,7 @@ class SolverSparta(Solver):
 
     available = AVAILABLE
     gpu = GPU
+    metal = METAL
     requires = "SPARTA 0.2.0 or newer, installed from the latest release: https://github.com/FennisRobert/SPARTA/releases/latest"
 
     req_sorter = False

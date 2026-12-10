@@ -248,3 +248,41 @@ def test_the_other_end_of_a_line_takes_the_converged_face_moved():
     pb, _, _ = b.mesh.arrays()
     assert np.allclose(pb - pa, (pb - pa)[:, :1]) and np.linalg.norm((pb - pa)[:, 0]) > 1e-3   # the same mesh, moved
     assert p2.get_modes(k0)[0].Z0 == pytest.approx(p1.get_modes(k0)[0].Z0, rel=2e-3)
+
+
+# [Written by Claude]
+def test_shape_key_sees_a_wider_trace_with_narrower_gaps():
+    """A coplanar line: trace 0.8 -> 0.9 mm with the gaps 0.05 mm narrower keeps area, moments and conductor
+    length; the conductor ends (points of the geometry) tell the two cross-sections apart, so the converged face of
+    one is not taken for the other (tuning of the trace width)."""
+    from types import SimpleNamespace
+    from emerge._emerge.physics.microwave.port_impedance import _conductor_corners
+
+    def mesh(w):
+        xs = [-5.0, -w / 2 - 0.3, -w / 2, w / 2, w / 2 + 0.3, 5.0]     # ground | gap | trace | gap | ground
+        pts = sorted(set([-5.0, -4.0, -3.0, -2.0, -1.0, xs[1], xs[2], 0.0, xs[3], xs[4], 1.0, 2.0, 3.0, 4.0, 5.0]))
+        nodes = np.array([[x, 0.0, 0.0] for x in pts]).T
+        edges = [(i, i + 1) for i in range(len(pts) - 1)
+                 if not (xs[1] <= pts[i] < xs[2] or xs[3] <= pts[i] < xs[4])]   # no conductor in the gaps
+        return SimpleNamespace(nodes=nodes, edges=np.array(edges).T, etag_to_edge={}), set(range(len(edges)))
+
+    m1, e1 = mesh(0.8)
+    m2, e2 = mesh(0.9)
+    c = np.zeros(3)
+    assert _conductor_corners(m1, e1, c, 1e-3) != _conductor_corners(m2, e2, c, 1e-3)
+    assert len(_conductor_corners(m1, e1, c, 1e-3)) == 6          # the free ends; straight runs are no corners
+
+
+# [Written by Claude]
+def test_cached_face_does_not_keep_the_simulation_alive():
+    """The converged faces stay in a module cache over simulations; they hold the solver and the port only weakly,
+    so the cache does not keep every simulation of a session (its mesh and matrices) in memory."""
+    import weakref
+    from emerge._emerge.physics.microwave import port_impedance as P
+    sim, port, _ = _microstrip(True, "PV")
+    faces = [s.face for s in P._SHAPES.values() if s.face.mw is sim.mw]
+    assert faces
+    for f in faces:
+        assert isinstance(f.__dict__["_mw"], weakref.ref) and isinstance(f.__dict__["_port"], weakref.ref)
+        assert "mw" not in f.__dict__ and "port" not in f.__dict__
+    em.cleanup()

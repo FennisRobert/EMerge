@@ -268,7 +268,8 @@ def _eig_near(A, B, solve_ids: np.ndarray, shifts: list[float], kmax2: float) ->
                   options=dict(SymmetricMode=True))
         op = LinearOperator(Ar.shape, matvec=lambda x: lu.solve(Br @ x), dtype=np.complex128)
         k = len(shifts)
-        theta, v = eigs(op, k=k, which="LM", ncv=min(n - 1, max(2 * k + 1, 8)), tol=1e-9)
+        theta, v = eigs(op, k=k, which="LM", ncv=min(n - 1, max(2 * k + 1, 8)), tol=1e-9,
+                         v0=np.ones(n, dtype=complex))   # a fixed start: the same face gives the same refinement
     except (RuntimeError, ArpackNoConvergence):
         return empty
     lam = sigma + 1.0 / theta
@@ -292,7 +293,7 @@ class PortFace:
     def __init__(self, mw, port, itri_port: np.ndarray, er: np.ndarray, ur: np.ndarray, cond: np.ndarray,
                  inward_normal: np.ndarray):
         mesh = mw.mesh
-        self.mw, self.port = mw, port
+        self.mw, self.port = mw, port         # held weakly (see the properties below)
         self.normal = np.asarray(inward_normal, float)
         itri = np.asarray(itri_port, int)
         tris = mesh.tris[:, itri]
@@ -329,6 +330,28 @@ class PortFace:
         self.history: list[dict] = []
         self.converged = False
         self.coarse_nodes = mesh.nodes[:, used].copy()      # the face as the 3D mesh has it
+
+    # The face outlives its simulation in the cache of converged faces (_SHAPES); a strong reference to the solver
+    # and the port would keep every simulation of a session in memory.
+    @property
+    def mw(self):
+        ref = self.__dict__.get("_mw")
+        return ref() if ref is not None else None
+
+    @mw.setter
+    def mw(self, value):
+        import weakref
+        self.__dict__["_mw"] = weakref.ref(value) if value is not None else None
+
+    @property
+    def port(self):
+        ref = self.__dict__.get("_port")
+        return ref() if ref is not None else None
+
+    @port.setter
+    def port(self, value):
+        import weakref
+        self.__dict__["_port"] = weakref.ref(value) if value is not None else None
 
     def rebind(self, new: "PortFace") -> "PortFace":
         """This refined face for another simulation or port of the same cross-section: the mesh, its materials and
@@ -672,7 +695,39 @@ def _shape_key(mw, port, itri_port, er: np.ndarray, cond: np.ndarray) -> tuple:
     n = np.asarray(port.cs._basis, float)[:, 2]
     n = n if n[int(np.argmax(np.abs(n)))] > 0 else -n        # the same plane for both directions
     return (port.impedance_definition, r3(area), tuple(r3(m) for m in mom), mats, r3(pec_len), ncond > 0,
-            tuple(int(v) for v in np.round(c.ravel() / grid)), tuple(np.round(n, 3).tolist()))
+            tuple(int(v) for v in np.round(c.ravel() / grid)), tuple(np.round(n, 3).tolist()),
+            _conductor_corners(mesh, face_edges, c, 0.1 * grid))
+
+
+# [Written by Claude]
+def _conductor_corners(mesh, face_edges: set, centre: np.ndarray, grid: float) -> tuple:
+    """The free ends and corners of the conductor edges of a port face, relative to its centroid on a grid: points
+    of the geometry, not of the mesh (a node between two edges of the same CAD curve is no corner, also on a coarsely
+    meshed circle; without curve tags a turn above 35 degrees is one). Area, moments and conductor length stay the
+    same when a trace gets wider and the gaps next to it narrower (a coplanar line in tuning), these points do not."""
+    curve_of = {}
+    for tag, el in getattr(mesh, "etag_to_edge", {}).items():
+        for e in el:
+            curve_of[int(e)] = int(tag)
+    adj: dict = {}
+    for e in face_edges:
+        a, b = int(mesh.edges[0, e]), int(mesh.edges[1, e])
+        adj.setdefault(a, []).append((b, curve_of.get(int(e))))
+        adj.setdefault(b, []).append((a, curve_of.get(int(e))))
+    pts = []
+    for v, nb in adj.items():
+        if len(nb) == 2:
+            (n0, c0), (n1, c1) = nb
+            if c0 is not None and c0 == c1:          # inside one curve of the geometry
+                continue
+            if c0 is None or c1 is None:
+                u = mesh.nodes[:, n0] - mesh.nodes[:, v]
+                w = mesh.nodes[:, n1] - mesh.nodes[:, v]
+                cos = -float(u @ w) / max(float(np.linalg.norm(u) * np.linalg.norm(w)), 1e-300)
+                if cos > np.cos(np.radians(35)):    # (nearly) straight on
+                    continue
+        pts.append(tuple(int(x) for x in np.round((mesh.nodes[:, v] - centre.ravel()) / grid)))
+    return tuple(sorted(pts))
 
 
 # [Written by Claude]
@@ -937,7 +992,8 @@ def _translated_shape(face: "PortFace", skey, tol: float) -> "_Shape | None":
     port: only where every node of this port's face is a node of the other face moved by the shift of the centroids,
     so the two faces are the same triangles in another place."""
     for key, other in list(_SHAPES.items()):
-        if key[:-2] != skey[:-2] or key[-1] != skey[-1] or not other.face.converged or other.failed \
+        # the same key but for the centroid
+        if key[:6] + key[7:] != skey[:6] + skey[7:] or not other.face.converged or other.failed \
                 or other.tol is None or other.tol > tol * (1 + 1e-9):
             continue
         A, B = other.face.coarse_nodes, face.coarse_nodes

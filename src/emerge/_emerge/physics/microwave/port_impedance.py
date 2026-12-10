@@ -551,21 +551,30 @@ class _Ratio:
         self.coarse = coarse
         self.k: list[float] = []
         self.r: list[list[float]] = []
+        # direct: the values are the converged impedance itself, not a ratio (see build)
+        self.direct = False
 
     def _at(self, shape: _Shape, k: float, betas, settings, port):
         zf = shape.z(k, betas, settings.mw_port_zo_tol, settings.mw_port_zo_max_tris, port)
-        if zf is None:
-            return None
+        if zf is None or self.direct:
+            return zf
         zc = self.coarse.solve(k, betas)["z"]
         if any(v is None for v in zc):
             return None
         return [a / b for a, b in zip(zf, zc)]
 
-    def build(self, shape: _Shape, kmin: float, kmax: float, k0: float, beta0, settings, port) -> bool:
-        """Computes the ratio over [kmin, kmax]; the modes there are found near beta0 * k / k0."""
+    def build(self, shape: _Shape, kmin: float, kmax: float, k0: float, beta0, z0_3d, settings, port) -> bool:
+        """Computes the ratio over [kmin, kmax]; the modes there are found near beta0 * k / k0.
+
+        The ratio needs the unrefined copy of the face to reproduce the impedance z0_3d of the modal analysis at k0.
+        Where it does not (the analysis solved the face differently, for example curved), the converged impedance
+        itself is interpolated over frequency, with the same check in the middle."""
         def betas(k):
             return [b * k / k0 for b in beta0]
         tol = settings.mw_port_zo_tol
+        zc = self.coarse.solve(k0, betas(k0))["z"]
+        if any(v is None for v in zc) or max(abs(a - abs(b)) / abs(b) for a, b in zip(zc, z0_3d)) > tol:
+            self.direct = True
         # the face is refined at the highest frequency, where the field is most concentrated
         pts = {}
         for k in (kmax, kmin):
@@ -601,7 +610,8 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
     converged one. The mode on the 3D mesh is not changed otherwise; its impedance on the 3D mesh stays available as
     mode.Z0_mesh.
 
-    Z0 = Z0_3D(k0) * ratio(k0), with the ratio converged / 3D-mesh impedance of _Ratio: refined once per
+    Z0 = Z0_3D(k0) * ratio(k0) (or the converged impedance interpolated directly where the unrefined copy of the
+    face does not reproduce Z0_3D, see _Ratio.build), with the ratio converged / 3D-mesh impedance of _Ratio: refined once per
     cross-section at the highest frequency (ports with the same cross-section share the face), solved at the lowest
     and the highest frequency and in between until linear interpolation holds to tol/2. The ratio is set mostly by
     the field at the conductor edges and changes slowly with frequency (100 ohm microstrip on 0.508 mm: 1.097 at
@@ -633,11 +643,16 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
     ratio = getattr(port, "_zo_ratio", None)
     if ratio is None or ratio[0] != mkey or not (ratio[1].k[0] <= k0 * (1 + 1e-9) and k0 <= ratio[1].k[-1] * (1 + 1e-9)):
         r = _Ratio(PortFace(mw, port, itri_port, er, ur, cond, inward_normal))
-        if not r.build(shape, kmin, kmax, k0, [m.beta for m in modes], settings, port):
+        if not r.build(shape, kmin, kmax, k0, [m.beta for m in modes], [m.Z0 for m in modes], settings, port):
             return
         port._zo_ratio = ratio = (mkey, r)
-        logger.info(f"Port {port.port_number}: converged / 3D-mesh impedance "
-                    + ", ".join(f"{k * C0 / 2 / np.pi / 1e9:.4g} GHz {v[0]:.4f}" for k, v in zip(r.k, r.r)))
+        if r.direct:
+            logger.info(f"Port {port.port_number}: converged impedance (the face of the modal analysis differs from "
+                        f"its unrefined copy) " + ", ".join(f"{k * C0 / 2 / np.pi / 1e9:.4g} GHz {v[0]:.4g} ohm"
+                                                            for k, v in zip(r.k, r.r)))
+        else:
+            logger.info(f"Port {port.port_number}: converged / 3D-mesh impedance "
+                        + ", ".join(f"{k * C0 / 2 / np.pi / 1e9:.4g} GHz {v[0]:.4f}" for k, v in zip(r.k, r.r)))
     for m, f in zip(modes, ratio[1](k0)):
         m.Z0_mesh = m.Z0
-        m.Z0 = abs(m.Z0) * f
+        m.Z0 = f if ratio[1].direct else abs(m.Z0) * f

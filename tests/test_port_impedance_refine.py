@@ -132,3 +132,19 @@ def test_ports_with_the_same_cross_section_share_the_face():
     assert p2._zo_faces[1].mesh is p1._zo_faces[1].mesh
     assert len(p2._zo_faces[1].history) == steps
     assert p2.get_modes(k0)[0].Z0 == pytest.approx(p1.get_modes(k0)[0].Z0, rel=1e-9)
+
+
+def test_face_solved_differently_takes_the_converged_impedance_directly():
+    # the ratio needs the unrefined copy of the face to reproduce the impedance of the modal analysis; where the
+    # analysis solved the face differently (here: its Z0 shifted by 5 %), Z0 is the converged impedance itself
+    from emerge._emerge.physics.microwave import port_impedance
+    sim, port, m = _microstrip(True, "PV")
+    assert not port._zo_ratio[1].direct
+    z_ref = m.Z0
+    r_old = port._zo_ratio[1]
+    shape = port_impedance._SHAPES[port._zo_faces[0]]
+    r = port_impedance._Ratio(r_old.coarse)
+    k0 = r_old.k[0]
+    assert r.build(shape, k0, k0, k0, [m.beta], [1.05 * m.Z0_mesh], sim.mw._settings, port)
+    assert r.direct
+    assert r(k0)[0] == pytest.approx(z_ref, rel=1e-9)

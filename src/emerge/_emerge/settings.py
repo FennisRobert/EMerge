@@ -53,6 +53,32 @@ class Settings:
         # Keep the field solution of every frequency of a sweep (run_sweep / run_sweep_distributed) in
         # data.field. False keeps only the S-parameters and port data, for long sweeps of large models.
 
+        # [Written by Claude]
+        self.mw_port_zo_refine: bool = False
+        # Compute the characteristic impedance of TEM port modes on a separate 2D mesh of the port face that is
+        # refined adaptively until Z0 converges. The mode used for the S-parameters (on the 3D mesh) is not
+        # changed, only Z0, which sets the reference impedance (renormalization, Touchstone).
+
+        # [Written by Claude]
+        self.mw_port_zo_tol: float = 0.003
+        # Relative change of Z0 over two refinement steps (about twice the triangles) below which Z0 counts as
+        # converged (at two steps in a row); also the accuracy of the frequency interpolation of the correction.
+
+        # [Written by Claude]
+        self.mw_port_zo_max_tris: int = 60000
+        # Maximum number of triangles of the refined 2D port mesh.
+
+        # [Written by Claude]
+        self.mw_port_zo_band: tuple | None = None
+        # (fmin, fmax) in Hz over which the converged port values are checked and interpolated. None: the
+        # frequencies of the simulation. Set it to the whole band when the frequencies are solved in groups (parallel
+        # sweeps), so that every group interpolates between the same points.
+
+        # [Written by Claude]
+        self.mw_port_zo_cache_dir: str = ""
+        # Folder in which converged port faces are kept over runs (one small .npz per port face, keyed by its
+        # cross-section, place, lines and materials). Empty: only within one process.
+
         self.sim_symmetry_limit: float = 0.02
         # Threshold for the symmetry handling of direct solvers. This ratio defines the maximum allowed
         # ratio between the highest Sparse matrix entry and the difference between any two items ij and ji:

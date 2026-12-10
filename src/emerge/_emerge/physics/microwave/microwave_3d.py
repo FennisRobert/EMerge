@@ -277,6 +277,48 @@ def shortest_path(xyz1: np.ndarray, xyz2: np.ndarray, Npts: int) -> np.ndarray:
     return path
 
 
+# [Written by Claude]
+def centre_voltage_path(mesh: "Mesh3D", itri_port: np.ndarray, island1: list[int], island2: list[int],
+                        rel_tol: float = 0.02, nsub: int = 8) -> np.ndarray:
+    """The voltage path between two port conductors: from the middle of the side of conductor 1 that faces
+    conductor 2 straight to the nearest point of conductor 2 (for a microstrip: from the middle of the trace down to
+    the ground). The plain shortest path between the conductor nodes starts at an arbitrary node of that side,
+    often at the edge of the trace, where the field is singular, and its voltage depends on the mesh.
+
+    Args:
+        mesh (Mesh3D): The mesh
+        itri_port (np.ndarray): The triangles of the port face
+        island1 (list[int]): The nodes of conductor 1 (the start, positive)
+        island2 (list[int]): The nodes of conductor 2
+        rel_tol (float): Points of conductor 1 within (1 + rel_tol) of the smallest distance face conductor 2
+        nsub (int): Points per conductor edge
+
+    Returns:
+        np.ndarray: The start and end point of the path, shape (3, 2)
+    """
+    from scipy.spatial import cKDTree
+
+    edges = np.unique(mesh.tri_to_edge[:, np.asarray(itri_port)].ravel())
+
+    def sample(island: list[int], n: int = nsub) -> np.ndarray:
+        nodes = set(int(n) for n in island)
+        e = [i for i in edges if int(mesh.edges[0, i]) in nodes and int(mesh.edges[1, i]) in nodes]
+        if not e:
+            return mesh.nodes[:, list(nodes)]
+        a, b = mesh.nodes[:, mesh.edges[0, e]], mesh.nodes[:, mesh.edges[1, e]]
+        t = np.linspace(0, 1, n + 1)
+        return (a[:, :, None] * (1 - t) + b[:, :, None] * t).reshape(3, -1)
+
+    p1, p2 = sample(island1), sample(island2, 4 * nsub)
+    tree2 = cKDTree(p2.T)
+    d, _ = tree2.query(p1.T)
+    facing = p1[:, d <= d.min() * (1 + rel_tol) + 1e-15]
+    centre = facing.mean(axis=1, keepdims=True)
+    start = facing[:, np.argmin(np.linalg.norm(facing - centre, axis=0))]
+    _, i2 = tree2.query(start)
+    return np.stack([start, p2[:, i2]], axis=1)
+
+
 def construct_pec_contour(
     mesh: "Mesh3D",
     surface_tri_ids: np.ndarray,
@@ -1055,6 +1097,94 @@ class Microwave3D(GenericPhysics3D):
         port._island_cache = (key, g1, g2)
         return g1, g2, True
 
+    # [Written by Claude]
+    def _single_conductor_impedance(self, port: ModalPort, mode, itri_port: np.ndarray, cond: np.ndarray,
+                                    inward_normal: np.ndarray) -> None:
+        """Z0 of a propagating mode of a port with a single conductor (a hollow waveguide), which has no voltage
+        between two conductors. Zpi = 2P/I² of the 1 W mode, with I the longitudinal wall current that flows in one
+        direction: the integral of the positive part of J_z = (n x H)·z over the conductor boundary of the port face
+        (for TE10 of a rectangular guide the current on one broad wall, Zpi = π²b/(8a)·Z_TE). Zpv and Zvi need a
+        voltage integration line (port.voltage_integration_line); without one, Zpi is used.
+
+        Args:
+            port (ModalPort): The port
+            mode: The port mode, normalized to 1 W
+            itri_port (np.ndarray): The triangles of the port face
+            cond (np.ndarray): The conductivity per triangle
+            inward_normal (np.ndarray): The inward normal of the port face
+        """
+        kind = port.impedance_definition
+        voltage = None
+        if "V" in kind and len(port.voltage_integration_line) > 0:
+            voltage = abs(port.voltage_integration_line[0].line_integral(mode.E_function))
+        current = self._wall_current(port, mode, itri_port, cond, inward_normal) if "I" in kind or voltage is None \
+            else None
+        if voltage is not None and kind == "PV":
+            mode.Z0 = voltage ** 2 / 2
+        elif voltage is not None and kind == "VI" and current:
+            mode.Z0 = voltage / current
+        elif current:
+            if kind != "PI":
+                logger.info(f"{port}: Z0 of mode {mode.modetype} as PI ({kind} needs a voltage integration line)")
+            mode.Z0 = 2 / current ** 2
+        else:
+            logger.warning(f"{port}: no wall current found, Z0 of the {mode.modetype} mode is not computed.")
+            return
+        logger.info(f"Port Z0 = {mode.Z0:.1f} Ω ({kind if voltage is not None else 'PI'}, {mode.modetype} mode)")
+
+    # [Written by Claude]
+    def _wall_current(self, port: ModalPort, mode, itri_port: np.ndarray, cond: np.ndarray,
+                      inward_normal: np.ndarray) -> float | None:
+        """The longitudinal wall current of a port mode that flows in one direction: the mean of the integrals of
+        the positive and of the negative part of J_z = (n x H)·z over the conductor edges of the port face, with n
+        the normal of the conductor into the field. H is evaluated inside the field triangle next to each edge."""
+        mesh = self.mesh
+        itri_port = np.asarray(itri_port)
+        limit = 1e6
+        conductor_tri = np.abs(cond[itri_port]) > limit
+        pec_edges = set()
+        for bc in self.bc.get_conductors():
+            if len(bc.tags) > 0:
+                pec_edges.update(mesh.tri_to_edge[:, mesh.get_triangles(bc.tags)].ravel().tolist())
+        pec_edges.update(mesh.tri_to_edge[:, itri_port[conductor_tri]].ravel().tolist())
+        z = np.asarray(inward_normal, dtype=float)
+        z = z / np.linalg.norm(z)
+        gauss_t = np.array([0.5 - np.sqrt(15) / 10, 0.5, 0.5 + np.sqrt(15) / 10])
+        gauss_w = np.array([5, 8, 5]) / 18
+        pts, tang, wts = [], [], []
+        for itri, is_conductor in zip(itri_port, conductor_tri):
+            if is_conductor:
+                continue
+            tri_nodes = mesh.tris[:, itri]
+            centroid = mesh.nodes[:, tri_nodes].mean(axis=1)
+            for ie in mesh.tri_to_edge[:, itri]:
+                if int(ie) not in pec_edges:
+                    continue
+                a, b = mesh.nodes[:, mesh.edges[0, ie]], mesh.nodes[:, mesh.edges[1, ie]]
+                d = b - a
+                length = float(np.linalg.norm(d))
+                inward = centroid - (a + b) / 2
+                n_in = inward - d * (inward @ d) / length ** 2
+                n_in = n_in / np.linalg.norm(n_in)
+                t = np.cross(z, n_in)            # J_z = (n x H)·z = H·(z x n)
+                for gt, gw in zip(gauss_t, gauss_w):
+                    p = a + gt * d
+                    pts.append(p + 1e-3 * (centroid - p))
+                    tang.append(t)
+                    wts.append(gw * length)
+        if not pts:
+            return None
+        P = np.array(pts).T
+        H = np.asarray(mode.H_function.calcHxy(P[0], P[1], P[2]))
+        ht = np.sum(H * np.array(tang).T, axis=0)
+        jz = np.real(ht * np.exp(-1j * np.angle(ht[np.argmax(np.abs(ht))])))   # the mode's phase
+        w = np.array(wts)
+        i_plus = float(np.sum(w * np.clip(jz, 0, None)))
+        i_minus = float(-np.sum(w * np.clip(jz, None, 0)))
+        current = (i_plus + i_minus) / 2
+        logger.debug(f".. wall current {i_plus:.4g} / {i_minus:.4g} A (positive / negative)")
+        return current if current > 0 else None
+
     def _find_two_pec_islands(
         self, port: ModalPort, sigtri: np.ndarray
     ) -> tuple[list[int], list[int]]:
@@ -1102,6 +1232,9 @@ class Microwave3D(GenericPhysics3D):
         edge_ids = set(list(mesh.tri_to_edge[:, tri_ids].flatten()))
 
         port_pec_edges = np.array([i for i in pec_edges if i in edge_ids])
+        if len(port_pec_edges) == 0:
+            # [Written by Claude] No conductor on the port face (for example a guide with PMC walls)
+            return None, None
         
         pec_islands = mesh.find_edge_groups(port_pec_edges)
 
@@ -1152,6 +1285,10 @@ class Microwave3D(GenericPhysics3D):
         elif min_term is not None and plus_term is None and len(pec_islands) >= 2:
             plus_term = closest_other(min_term)
 
+        if len(pec_islands) < 2:
+            # [Written by Claude] A single conductor (a hollow waveguide): no voltage between conductors
+            logger.debug(f" - Found {len(pec_islands)} PEC island(s): a single conductor port.")
+            return None, None
         if plus_term is None or min_term is None or plus_term == min_term:
             logger.error(
                 f" - Found {len(pec_islands)} PEC islands without a terminal definition. Please use .set_terminals() to define which conductors are which polarity, or define the integration line manually."
@@ -2221,9 +2358,22 @@ class Microwave3D(GenericPhysics3D):
             # After normalization the mode carries 1 W.
             power = 1.0
 
+            # [Written by Claude] A propagating mode between two conductors that is not labelled TEM (a dispersive
+            # quasi-TEM mode, e.g. microstrip at high frequency, where Hz exceeds settings.qtem_limit) gets its Z0
+            # from the integration lines like a TEM mode; it keeps its label.
+            between_conductors = (
+                not (mode_type == "TEM" or TEM) and not evanescent
+                and self._port_islands(port, cond)[1] is not None
+            )
+            if not (mode_type == "TEM" or TEM or between_conductors):
+                if not evanescent:
+                    self._single_conductor_impedance(port, mode, itri_port, cond, inward_normal)
+                continue
+
             # Final port post processing. If the port is to be considered a TEM mode port:
-            if mode_type == "TEM" or TEM:
-                mode.modetype = "TEM"
+            if mode_type == "TEM" or TEM or between_conductors:
+                if not between_conductors:
+                    mode.modetype = "TEM"
 
                 impedance_type = port.impedance_definition
 
@@ -2250,7 +2400,7 @@ class Microwave3D(GenericPhysics3D):
 
                         nodes1 = self.mesh.nodes[:, island_group_1]
                         nodes2 = self.mesh.nodes[:, island_group_2]
-                        path = shortest_path(nodes1, nodes2, 2)
+                        path = centre_voltage_path(self.mesh, itri_port, island_group_1, island_group_2)
                         line = Line.from_points(path[:, 0], path[:, 1], 101)
                         port.voltage_integration_line.append(line)
 
@@ -2310,6 +2460,15 @@ class Microwave3D(GenericPhysics3D):
                     mode.Z0 = np.abs(voltage) / np.abs(current)
 
                 logger.info(f"Port Z0 = {mode.Z0:.1f} Ω ({impedance_type})")
+
+        # [Written by Claude] Z0 of the TEM modes on an adaptively refined 2D mesh of the port face (optional).
+        if self._settings.mw_port_zo_refine:
+            try:
+                from .port_impedance import refine_port_impedance
+                refine_port_impedance(self, port, k0, itri_port, er, ur, cond, inward_normal)
+            except Exception as err:  # the 3D-mesh Z0 stays
+                logger.opt(exception=err).warning(
+                    f"{port}: refined port impedance failed ({err}); keeping Z0 of the 3D mesh.")
 
         # [Written by Claude] A ModalPort without a propagating mode at this frequency (below cutoff), while modes of
         # other frequencies exist: it keeps the modes of the nearest one, with the decaying β of ModalPort.get_beta,

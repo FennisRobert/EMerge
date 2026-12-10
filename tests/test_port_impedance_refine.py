@@ -215,3 +215,36 @@ def test_curved_edge_goes_onto_the_circle_of_its_nodes():
     mid = (nodes[:, 0] + nodes[:, 1]) / 2
     q = project(mid, 987654)
     assert np.hypot(q[0] - 1e-3, q[1]) == pytest.approx(r, rel=1e-9) and q[2] == pytest.approx(5e-3)
+
+
+def test_the_other_end_of_a_line_takes_the_converged_face_moved():
+    from emerge._emerge.physics.microwave import port_impedance
+    port_impedance._SHAPES.clear()
+    h, w, f = 0.508, 1.1, 1e9
+    sim = em.Simulation("mszo3")
+    sim.settings.mw_port_zo_refine = True
+    lay = em.geo.PCB(h, unit=mm, material=em.Material(er=3.66), layers=2)
+    lay.new(0, 0, w, (1, 0), trace_layer=1).store("p1").straight(10, w).store("p2")
+    f1 = lay.modal_port(lay.load("p1"), 1, height=10 * h, width=24 * h)
+    f2 = lay.modal_port(lay.load("p2"), 2, height=10 * h, width=24 * h)
+    traces = lay.compile_paths(True)
+    lay.determine_bounds(leftmargin=0, topmargin=12 * h, rightmargin=0, bottommargin=12 * h)
+    lay.generate_pcb(True, merge=True)
+    lay.generate_air(10 * h)
+    sim.commit_geometry()
+    sim.mw.set_frequency(f)
+    sim.mw.set_resolution(0.25)
+    sim.mesher.set_boundary_size(traces, 0.5 * mm)
+    sim.generate_mesh()
+    p1 = sim.mw.bc.WavePort(f1, 1)
+    p2 = sim.mw.bc.WavePort(f2, 2)
+    sim.mw.bc.PEC(traces)
+    k0 = 2 * np.pi * f / 299792458
+    sim.mw.modal_analysis(p1, 1, direct=False, TEM=True, freq=f)
+    sim.mw.modal_analysis(p2, 1, direct=False, TEM=True, freq=f)
+    a, b = p1._zo_faces[1], p2._zo_faces[1]
+    assert a is not b and b.history == a.history                    # not refined again
+    pa, _, _ = a.mesh.arrays()
+    pb, _, _ = b.mesh.arrays()
+    assert np.allclose(pb - pa, (pb - pa)[:, :1]) and np.linalg.norm((pb - pa)[:, 0]) > 1e-3   # the same mesh, moved
+    assert p2.get_modes(k0)[0].Z0 == pytest.approx(p1.get_modes(k0)[0].Z0, rel=2e-3)

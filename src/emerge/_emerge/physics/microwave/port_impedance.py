@@ -158,6 +158,11 @@ class _Bisection:
         keep = self.living()
         return np.array(self.p).T, np.array([self.T[i] for i in keep]).T, np.array([self.mat[i] for i in keep])
 
+    def translated(self, d: np.ndarray) -> "_Bisection":
+        """A copy of the current mesh moved by d (its living triangles; no curve projection)."""
+        nodes, tris, mat = self.arrays()
+        return _Bisection(nodes + np.asarray(d, float)[:, None], tris, mat, set(self.pec), {})
+
 
 # [Written by Claude]
 def _gmsh_projector(mesh, edge_curve: dict, nodes: np.ndarray | None = None, normal: np.ndarray | None = None):
@@ -323,6 +328,7 @@ class PortFace:
                                _gmsh_projector(mesh, edge_curve, mesh.nodes[:, used], self.normal))
         self.history: list[dict] = []
         self.converged = False
+        self.coarse_nodes = mesh.nodes[:, used].copy()      # the face as the 3D mesh has it
 
     def rebind(self, new: "PortFace") -> "PortFace":
         """This refined face for another simulation or port of the same cross-section: the mesh, its materials and
@@ -376,9 +382,10 @@ class PortFace:
         solve_ids = np.flatnonzero(~pec)
         kmax2 = float(np.real(k0 ** 2 * np.max(er) * np.max(ur)))
         shifts = [-(complex(b) ** 2).real for b in betas]
-        vals, vecs = _eig_near(A, B, solve_ids, shifts, kmax2)
+        # one mode more than asked for: a neighbour of the same propagation constant shows a degenerate pair
+        vals, vecs = _eig_near(A, B, solve_ids, shifts + [shifts[-1]], kmax2)
         if vals.shape[0] < len(betas):
-            vals, vecs, _ = mw.solveroutine.eig_boundary(A, B, solve_ids, len(betas), shifts, kmax2,
+            vals, vecs, _ = mw.solveroutine.eig_boundary(A, B, solve_ids, len(betas) + 1, shifts, kmax2,
                                                          None, keep_evanescent=False)
         found = np.emath.sqrt(-vals)
         found = np.where(np.imag(found) > 0, np.conj(found), found)
@@ -392,6 +399,7 @@ class PortFace:
             i = int(order[0])
             taken.add(i)
             beta = found[i]
+            degenerate = any(j != i and abs(found[j] - beta) < 1e-3 * abs(beta) for j in range(len(found)))
             Emode = np.zeros((nlf.n_field,), dtype=np.complex128)
             Emode[solve_ids] = vecs[:, i]
             Emode[: nlf.n_xy] = Emode[: nlf.n_xy] / beta
@@ -407,7 +415,7 @@ class PortFace:
             fH = nlf.interpolate_Hf(Emode * s, k0, ur, beta)
             # the lines in segments fine enough for the refined face (the field is singular at the edge of a
             # conductor where a line may start)
-            rec = {"beta": complex(beta),
+            rec = {"beta": complex(beta), "degenerate": bool(degenerate),
                    "V": {lk: complex(self._fine(ln, lk).line_integral(fE)) for lk, ln in spec.vlines.items()},
                    "I": {lk: complex(self._fine(ln, lk).line_integral(fH.calcHxy)) for lk, ln in spec.ilines.items()}}
             out["modes"].append(rec)
@@ -471,6 +479,10 @@ class PortFace:
             if q is None:
                 logger.warning(f"{self.port}: no mode found on the port face at {n} triangles before the port "
                                "impedance converged; the port keeps the values of the 3D mesh")
+                return sol["modes"], False
+            if any(r.get("degenerate") for r in sol["modes"]):
+                logger.info(f"{self.port}: a port mode has a second mode of the same propagation constant (lines in a "
+                            "homogeneous dielectric); the port keeps the impedance of the 3D mesh")
                 return sol["modes"], False
             hist.append(q)
             recs.append(sol["modes"])
@@ -619,6 +631,7 @@ def _shape_key(mw, port, itri_port, er: np.ndarray, cond: np.ndarray) -> tuple:
         return float(f"{x:.3g}")
     grid = 1e-3 * np.sqrt(r3(area))
     n = np.asarray(port.cs._basis, float)[:, 2]
+    n = n if n[int(np.argmax(np.abs(n)))] > 0 else -n        # the same plane for both directions
     return (port.impedance_definition, r3(area), tuple(r3(m) for m in mom), mats, r3(pec_len), ncond > 0,
             tuple(int(v) for v in np.round(c.ravel() / grid)), tuple(np.round(n, 3).tolist()))
 
@@ -880,6 +893,35 @@ class _Ratio:
 
 
 # [Written by Claude]
+def _translated_shape(face: "PortFace", skey, tol: float) -> "_Shape | None":
+    """The converged face of another port with the same cross-section (the other end of a line), moved onto this
+    port: only where every node of this port's face is a node of the other face moved by the shift of the centroids,
+    so the two faces are the same triangles in another place."""
+    for key, other in list(_SHAPES.items()):
+        if key[:-2] != skey[:-2] or key[-1] != skey[-1] or not other.face.converged or other.failed \
+                or other.tol is None or other.tol > tol * (1 + 1e-9):
+            continue
+        A, B = other.face.coarse_nodes, face.coarse_nodes
+        if A.shape != B.shape:
+            continue
+        d = B.mean(axis=1) - A.mean(axis=1)
+        size = float(np.max(np.ptp(B, axis=1)))
+        a = np.round((A + d[:, None]) / (1e-6 * size)).astype(np.int64)
+        b = np.round(B / (1e-6 * size)).astype(np.int64)
+        if not np.array_equal(np.unique(a, axis=1), np.unique(b, axis=1)):
+            continue
+        face.mesh = other.face.mesh.translated(d)
+        face.er0, face.ur0, face.cond0, face.pec_mat = other.face.er0, other.face.ur0, other.face.cond0, \
+            other.face.pec_mat
+        face.history = list(other.face.history)
+        face.converged = True
+        shape = _Shape(face)
+        shape.tol = other.tol
+        return shape
+    return None
+
+
+# [Written by Claude]
 def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.ndarray, ur: np.ndarray,
                           cond: np.ndarray, inward_normal: np.ndarray) -> None:
     """Replaces the characteristic impedance of the TEM modes that the modal analysis just found at k0 by the
@@ -935,8 +977,13 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
             logger.info(f"Port {port.port_number}: converged port face taken from the cache "
                         f"({face.history[-1]['triangles'] if face.history else '?'} triangles)")
         else:
-            shape = _Shape(face)
-            shape.tol = settings.mw_port_zo_tol
+            shape = _translated_shape(face, skey, settings.mw_port_zo_tol)
+            if shape is not None:
+                logger.info(f"Port {port.port_number}: converged port face of a port with the same cross-section "
+                            f"({face.history[-1]['triangles'] if face.history else '?'} triangles)")
+            else:
+                shape = _Shape(face)
+                shape.tol = settings.mw_port_zo_tol
         shape.file, shape.key = path, skey
         _SHAPES[skey] = shape
         while len(_SHAPES) > 32:

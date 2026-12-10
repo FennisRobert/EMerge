@@ -68,11 +68,37 @@ def test_quasi_tem_mode_with_forced_tem():
     em.cleanup()
 
 
+def _boxed_microstrip(swap: bool) -> ModalPort:
+    """A 100 ohm microstrip (0.28 mm on 0.508 mm), its port face meshed with 0.5 mm: coarse enough that the
+    closest pair of nodes of trace and ground lies at the edge of the trace."""
+    h, w = 0.508, 0.28
+    sim = em.Simulation("vpath", loglevel="ERROR", reset_settings=True)
+    lay = em.geo.PCB(h, unit=mm, material=em.Material(er=3.66), layers=2)
+    lay.new(0, 0, w, (1, 0), trace_layer=1).store("p1").straight(10, w)
+    face = lay.modal_port(lay.load("p1"), 1, height=10 * h, width=24 * h)
+    traces = lay.compile_paths(True)
+    lay.determine_bounds(leftmargin=0, topmargin=12 * h, rightmargin=0, bottommargin=12 * h)
+    lay.generate_pcb(True, merge=True)
+    lay.generate_air(10 * h)
+    sim.commit_geometry()
+    sim.mw.set_frequency(1e9)
+    sim.mw.set_resolution(0.25)
+    sim.mesher.set_face_size(face, 0.5 * mm)
+    sim.mesher.set_boundary_size(traces, 0.5 * mm)
+    sim.generate_mesh()
+    port = sim.mw.bc.WavePort(face, 1)
+    sim.mw.bc.PEC(traces)
+    if swap:
+        port.set_terminals(negative=traces)
+    sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=1e9)
+    return port
+
+
 def test_voltage_path_starts_in_the_middle_of_the_trace():
     # The trace runs along x, centred on y = 0: the path goes straight down from its middle, not from its edge
     # (where the field is singular), also when the trace is the negative terminal.
     for swap in (False, True):
-        port, _ = _microstrip_port("TEM", swap=swap)
+        port = _boxed_microstrip(swap)
         line = np.array(port.voltage_integration_line[0].cmid)
         assert np.all(np.abs(line[1, [0, -1]]) < 0.01 * mm), line[:, [0, -1]]
         em.cleanup()

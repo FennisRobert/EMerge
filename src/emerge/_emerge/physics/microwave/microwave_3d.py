@@ -1232,6 +1232,9 @@ class Microwave3D(GenericPhysics3D):
         edge_ids = set(list(mesh.tri_to_edge[:, tri_ids].flatten()))
 
         port_pec_edges = np.array([i for i in pec_edges if i in edge_ids])
+        if len(port_pec_edges) == 0:
+            # [Written by Claude] No conductor on the port face (for example a guide with PMC walls)
+            return None, None
         
         pec_islands = mesh.find_edge_groups(port_pec_edges)
 

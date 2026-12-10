@@ -18,9 +18,8 @@ dependencies = [
     "msgpack-numpy>=0.4.8",
     "psutil>=7.2.2",
     "emerge-aasds>=0.4.0; sys_platform == 'darwin'",
-    # Only where SPARTA publishes wheels: elsewhere pip would try to compile it, and a failed build would stop the
-    # whole install. EMerge runs without SPARTA (the other solvers take over).
-    "sparta-solver>=0.3.7, <0.4; sys_platform == 'darwin' or (sys_platform == 'win32' and platform_machine == 'AMD64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64'))",
+    # hertzon: no sparta-solver here. Hertzon installs SPARTA only when the user chooses it (installer component,
+    # Tools > Options); EMerge runs without it. main: "sparta-solver>=0.3.7, <0.4" where SPARTA has wheels.
 ]
 
 [project.optional-dependencies]

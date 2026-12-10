@@ -1447,7 +1447,11 @@ class Microwave3D(GenericPhysics3D):
         preds = port._predict_beta2(k0)
         modal = not isinstance(port, WavePort)
         if not (modal and np.any(np.real(preds) <= 0)):
-            self.modal_analysis(port, 2 * N + 4, direct=False, freq=freq, neff2_shifts=list(np.real(preds) / k0**2))
+            # N modes asked: the Arnoldi solve around the predictions returns every valid mode of its N + 6 vectors,
+            # which are the candidates of the matching. Asking 2N + 4 made it solve 2N + 10 vectors and, where fewer
+            # valid modes exist near the predictions (a single mode microstrip port), a second, wider solve: the
+            # port modes of a fast sweep over 1001 frequencies took 70 s longer, with the same tracks.
+            self.modal_analysis(port, N, direct=False, freq=freq, neff2_shifts=list(np.real(preds) / k0**2))
             if len(port.available_modes.get(k0, [])) >= N:
                 port._continue_tracks(k0, preds)
                 return
@@ -2342,12 +2346,16 @@ class Microwave3D(GenericPhysics3D):
             else:
                 power = compute_avg_power_flux(nlf, portfE, portfH, inward_normal)
                 logger.debug(f".. Port power flux = {power:.3e} [W], inward normal = {inward_normal}")
-                if power <= 0.0:
+                # [Written by Claude] An evanescent candidate (the mode tracking of a sweep solves around predicted
+                # β² and keeps evanescent modes) carries no power: no error, and no characteristic impedance.
+                if power <= 0.0 and not evanescent:
                     logger.error(
                         f"{port}: mode {i + 1} ({mode_type}, beta = {beta:.3f} rad/m) carries {power:.3e} W "
                         f"along the inward normal {inward_normal}. Its fields or the port orientation are inconsistent."
                     )
                 mode.normalize_power(np.abs(power))
+                if evanescent:
+                    continue
             # After normalization the mode carries 1 W.
             power = 1.0
 
@@ -2462,6 +2470,10 @@ class Microwave3D(GenericPhysics3D):
         # [Written by Claude] Z0 of the TEM modes on an adaptively refined 2D mesh of the port face (optional),
         # after the port ordered its modes: it takes the first modes the port wants (hertzon).
         if self._settings.mw_port_zo_refine:
+            # hertzon: the number of modes of a user's analysis, which refine_port_impedance converges (main no longer
+            # keeps it on the port since 3.0.8)
+            if neff2_shifts is None:
+                port._nmodes_solved = max(getattr(port, "_nmodes_solved", 0), nmodes)
             try:
                 from .port_impedance import refine_port_impedance
                 refine_port_impedance(self, port, k0, itri_port, er, ur, cond, inward_normal)

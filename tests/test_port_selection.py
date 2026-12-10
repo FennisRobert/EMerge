@@ -54,8 +54,11 @@ def _microstrip_port(mode_type: str, swap: bool = False) -> tuple[ModalPort, flo
 
 def test_quasi_tem_mode_with_forced_tem():
     port, k0 = _microstrip_port("any")
-    assert port.get_modes(k0)[0].modetype == "TE"  # classified by qtem_limit: no Z0 from a voltage path
-    assert not port.voltage_integration_line
+    # classified by qtem_limit as TE; a propagating mode between two conductors still gets its Z0 from the paths
+    mode = port.get_modes(k0)[0]
+    assert mode.modetype == "TE"
+    assert port.voltage_integration_line
+    assert 45 < mode.Z0 < 56, mode.Z0
     em.cleanup()
 
     port, k0 = _microstrip_port("TEM")

@@ -2311,6 +2311,15 @@ class Microwave3D(GenericPhysics3D):
 
                 logger.info(f"Port Z0 = {mode.Z0:.1f} Ω ({impedance_type})")
 
+        # [Written by Claude] Z0 of the TEM modes on an adaptively refined 2D mesh of the port face (optional).
+        if self._settings.mw_port_zo_refine:
+            try:
+                from .port_impedance import refine_port_impedance
+                refine_port_impedance(self, port, k0, itri_port, er, ur, cond, inward_normal)
+            except Exception as err:  # the 3D-mesh Z0 stays
+                logger.opt(exception=err).warning(
+                    f"{port}: refined port impedance failed ({err}); keeping Z0 of the 3D mesh.")
+
         # [Written by Claude] A ModalPort without a propagating mode at this frequency (below cutoff), while modes of
         # other frequencies exist: it keeps the modes of the nearest one, with the decaying β of ModalPort.get_beta,
         # so the excitation, absorption and S-parameters of this frequency all use the same mode.

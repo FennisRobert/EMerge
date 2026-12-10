@@ -133,12 +133,85 @@ def test_face_solved_differently_takes_the_converged_impedance_directly():
     # analysis solved the face differently (here: its Z0 shifted by 5 %), Z0 is the converged impedance itself
     from emerge._emerge.physics.microwave import port_impedance
     sim, port, m = _microstrip(True, "PV")
-    assert not port._zo_ratio[1].direct
+    assert port._zo_ratio[1].direct == [False]
     z_ref = m.Z0
     r_old = port._zo_ratio[1]
     shape = port_impedance._SHAPES[port._zo_faces[0]]
-    r = port_impedance._Ratio(r_old.coarse)
+    r = port_impedance._Ratio(r_old.coarse, r_old.spec)
     k0 = r_old.k[0]
     assert r.build(shape, k0, k0, k0, [m.beta], [1.05 * m.Z0_mesh], sim.mw._settings, port)
-    assert r.direct
-    assert r(k0)[0] == pytest.approx(z_ref, rel=1e-9)
+    assert r.direct == [True]
+    assert r(k0)[0][0] == pytest.approx(z_ref, rel=1e-9)
+
+
+def _coupled_pair(freq=10e9):
+    """An edge-coupled microstrip pair (w 0.8, s 0.4 mm on 0.508 mm, er 3.66) in a shielded box, with a terminal line
+    from each trace to the ground."""
+    from emerge._emerge.coord import Line
+    h, w, s, Wb, Ha = 0.508, 0.8, 0.4, 6.0, 3.0
+    sim = em.Simulation("cpair")
+    sim.settings.mw_port_zo_refine = True
+    sub = em.geo.Box(Wb * mm, 20 * mm, h * mm, position=(-Wb / 2 * mm, 0, 0)).set_material(em.Material(er=3.66))
+    air = em.geo.Box(Wb * mm, 20 * mm, Ha * mm, position=(-Wb / 2 * mm, 0, h * mm))
+    tp = em.geo.XYPlate(w * mm, 20 * mm, position=(-(s / 2 + w) * mm, 0, h * mm))
+    tn = em.geo.XYPlate(w * mm, 20 * mm, position=(s / 2 * mm, 0, h * mm))
+    sim.commit_geometry()
+    sim.mw.set_frequency(freq)
+    sim.mw.set_resolution(0.25)
+    face = sub.face("-y") + air.face("-y")
+    sim.mesher.set_face_size(face, 0.5 * mm)
+    sim.generate_mesh()
+    port = sim.mw.bc.WavePort(face, 1)
+    sim.mw.bc.PEC(tp)
+    sim.mw.bc.PEC(tn)
+    xp, xn = -(s / 2 + w / 2) * mm, (s / 2 + w / 2) * mm
+    port.zo_terminal_lines = [((xp, 0, h * mm), (xp, 0, 0)), ((xn, 0, h * mm), (xn, 0, 0))]
+    port.voltage_integration_line = [Line.from_points(np.array([xp, 0, h * mm]), np.array([xp, 0, 0]), 101)]
+    return sim, port
+
+
+def _zc(port, k0):
+    """The characteristic impedance matrix of the pair from the converged terminal voltages of its 1 W modes."""
+    N = np.array([m.V_terminals for m in port.get_modes(k0)[:2]]).T
+    return np.real(N @ N.T) / 2
+
+
+def test_coupled_pair_terminal_voltages_converge(monkeypatch):
+    from emerge._emerge.physics.microwave import port_impedance
+    calls = []
+    original = port_impedance.refine_port_impedance
+
+    def spy(*args):
+        calls.append(args)
+        return original(*args)
+    monkeypatch.setattr(port_impedance, "refine_port_impedance", spy)
+    # coarse face (about 230 triangles): Zodd 47.6, Zeven 69.3 ohm; uniformly refined to 40k triangles 51.5 / 72.2
+    sim, port = _coupled_pair()
+    k0 = 2 * np.pi * 10e9 / 299792458
+    sim.mw.modal_analysis(port, 2, direct=False, TEM=True, freq=10e9)
+    zc = _zc(port, k0)
+    zodd, zeven = zc[0, 0] - zc[0, 1], zc[0, 0] + zc[0, 1]
+    assert zodd == pytest.approx(51.6, rel=0.01) and zeven == pytest.approx(72.3, rel=0.01)
+    assert zc[0, 0] == pytest.approx(zc[1, 1], rel=0.003)          # symmetric pair
+    # the modes are matched by propagation constant: another order of the same modes gets the same values
+    modes = port.available_modes[k0]
+    before = {id(m): m.V_terminals.copy() for m in modes[:2]}
+    for m in modes[:2]:
+        m._zo_refined = False
+    modes[0], modes[1] = modes[1], modes[0]
+    original(*calls[-1])
+    for m in modes[:2]:
+        assert np.allclose(m.V_terminals, before[id(m)])
+
+
+def test_curved_edge_goes_onto_the_circle_of_its_nodes():
+    # a curve tag gmsh does not know (or that names another curve) falls back to the circle through the face's nodes
+    from emerge._emerge.physics.microwave.port_impedance import _gmsh_projector
+    r, n = 1.3e-3, 12
+    t = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    nodes = np.vstack([r * np.cos(t) + 1e-3, r * np.sin(t), np.full(n, 5e-3)])
+    edge_curve = {(i, (i + 1) % n): 987654 for i in range(n)}
+    project = _gmsh_projector(None, edge_curve, nodes, np.array([0, 0, 1.0]))
+    mid = (nodes[:, 0] + nodes[:, 1]) / 2
+    q = project(mid, 987654)
+    assert np.hypot(q[0] - 1e-3, q[1]) == pytest.approx(r, rel=1e-9) and q[2] == pytest.approx(5e-3)

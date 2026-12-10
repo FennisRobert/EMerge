@@ -69,6 +69,12 @@ class Settings:
         # Maximum number of triangles of the refined 2D port mesh.
 
         # [Written by Claude]
+        self.mw_port_zo_band: tuple | None = None
+        # (fmin, fmax) in Hz over which the converged port values are checked and interpolated. None: the
+        # frequencies of the simulation. Set it to the whole band when the frequencies are solved in groups (parallel
+        # sweeps), so that every group interpolates between the same points.
+
+        # [Written by Claude]
         self.mw_port_zo_cache_dir: str = ""
         # Folder in which converged port faces are kept over runs (one small .npz per port face, keyed by its
         # cross-section, place, lines and materials). Empty: only within one process.

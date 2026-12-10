@@ -88,8 +88,39 @@ def test_refined_face_is_reused_at_other_frequencies():
     sim, port, _ = _microstrip(True, "PI")
     face = port._zo_faces[1]
     steps = len(face.history)
-    sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=1.2e9)   # one solve on the refined face
-    sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=1.1e9)   # between two anchors: interpolated
+    shape = sim.mw._zo_shapes[port._zo_faces[0]]
+    sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=1.5e9)   # within mw_port_zo_fstep: ratio, no solve
+    assert len(shape.anchors) == 1
+    sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=5e9)     # further: one solve on the refined face
+    assert len(shape.anchors) == 2
     assert port._zo_faces[1] is face
     assert len(face.history) == steps
-    assert len(face.anchors) == 2
+
+
+def test_ports_with_the_same_cross_section_share_the_face():
+    h, w, f = 0.508, 1.1, 1e9
+    sim = em.Simulation("mszo2")
+    sim.settings.mw_port_zo_refine = True
+    lay = em.geo.PCB(h, unit=mm, material=em.Material(er=3.66), layers=2)
+    lay.new(0, 0, w, (1, 0), trace_layer=1).store("p1").straight(10, w).store("p2")
+    f1 = lay.modal_port(lay.load("p1"), 1, height=10 * h, width=24 * h)
+    f2 = lay.modal_port(lay.load("p2"), 2, height=10 * h, width=24 * h)
+    traces = lay.compile_paths(True)
+    lay.determine_bounds(leftmargin=0, topmargin=12 * h, rightmargin=0, bottommargin=12 * h)
+    lay.generate_pcb(True, merge=True)
+    lay.generate_air(10 * h)
+    sim.commit_geometry()
+    sim.mw.set_frequency(f)
+    sim.mw.set_resolution(0.25)
+    sim.mesher.set_boundary_size(traces, 0.5 * mm)
+    sim.generate_mesh()
+    p1 = sim.mw.bc.WavePort(f1, 1)
+    p2 = sim.mw.bc.WavePort(f2, 2)
+    sim.mw.bc.PEC(traces)
+    k0 = 2 * np.pi * f / 299792458
+    sim.mw.modal_analysis(p1, 1, direct=False, TEM=True, freq=f)
+    steps = len(p1._zo_faces[1].history)
+    sim.mw.modal_analysis(p2, 1, direct=False, TEM=True, freq=f)
+    assert p2._zo_faces[1] is p1._zo_faces[1]
+    assert len(p1._zo_faces[1].history) == steps
+    assert p2.get_modes(k0)[0].Z0 == pytest.approx(p1.get_modes(k0)[0].Z0, rel=1e-9)

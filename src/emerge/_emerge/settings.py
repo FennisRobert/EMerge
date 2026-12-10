@@ -69,9 +69,9 @@ class Settings:
         # Maximum number of triangles of the refined 2D port mesh.
 
         # [Written by Claude]
-        self.mw_port_zo_fstep: float = 0.25
-        # The refined port mesh is solved again at each frequency, except between two solved frequencies at most
-        # this ratio (+1) apart, where Z0 is interpolated.
+        self.mw_port_zo_fstep: float = 1.0
+        # At a frequency within a factor (1 + mw_port_zo_fstep) of one solved on the refined port mesh, Z0 is the
+        # 3D-mesh Z0 times the ratio converged / 3D-mesh of that frequency; further away the refined mesh is solved.
 
         self.sim_symmetry_limit: float = 0.02
         # Threshold for the symmetry handling of direct solvers. This ratio defines the maximum allowed

@@ -14,8 +14,10 @@ characteristic impedance of the mode is replaced. The mode on the 3D mesh keeps 
 and its normalization, so the excitation, the absorption and the S-parameters normalized to the port are unchanged
 and fit the 3D mesh; the impedance enters the renormalization to a reference impedance and the reports.
 
-The refined mesh is kept per port face and reused at the other frequencies: there one eigenproblem is solved, and
-between frequencies closer than settings.mw_port_zo_fstep the impedance is interpolated.
+The refined mesh is kept per cross-section (ports with the same cross-section share it) and reused over the passes of
+the adaptive refinement. At other frequencies the impedance on the 3D mesh is scaled by the ratio converged / 3D mesh
+of the nearest solved frequency (it is set by the quasi-static field at the conductor edges and hardly depends on
+frequency); beyond a factor 1 + settings.mw_port_zo_fstep the refined face is solved again (one eigenproblem).
 
 Switched on with settings.mw_port_zo_refine (off by default).
 """
@@ -240,7 +242,6 @@ class PortFace:
                                _gmsh_projector(mesh, edge_curve))
         self.history: list[dict] = []
         self.converged = False
-        self.anchors: dict[float, list] = {}    # k0 -> [Z0 per mode]
 
     # -----------------------------------------------------------------------------------------------------------
     def _materials(self, mat: np.ndarray, k0: float):
@@ -420,14 +421,43 @@ class PortFace:
 # ---------------------------------------------------------------------------------------------------------------
 # entry from Microwave3D.modal_analysis
 # ---------------------------------------------------------------------------------------------------------------
-def _face_key(mw, port, itri_port) -> tuple:
-    """The port face by its geometry: the refined face is reused when the adaptive refinement changes the 3D mesh
-    (the face, its materials and its conductors stay the same), and made again when the geometry changes."""
+def _shape_key(mw, port, itri_port, er: np.ndarray, cond: np.ndarray) -> tuple:
+    """The cross-section of a port face, independent of where it lies and how it is turned: its area, the principal
+    extents of its nodes, the area share of each material and the length of its conductor edges. Ports with the same
+    cross-section (both ends of a line) share one refined face."""
+    mesh = mw.mesh
+    itri = np.asarray(itri_port)
+    nodes = mesh.nodes[:, np.unique(mesh.tris[:, itri])]
+    area = float(np.sum(mesh.areas[itri]))
+    scale = np.sqrt(area)
+    centred = (nodes - nodes.mean(axis=1, keepdims=True)) / scale
+    ext = np.sort(np.linalg.eigvalsh(centred @ centred.T / centred.shape[1]))
+    eps = np.round(np.real(er[0, 0, itri]), 6)
+    mats = tuple(sorted((float(e), round(float(np.sum(mesh.areas[itri][eps == e])) / area, 4))
+                        for e in np.unique(eps)))
+    conductors = set()
+    for bc in mw.bc.get_conductors():
+        if len(bc.tags) > 0:
+            conductors.update(mesh.tri_to_edge[:, mesh.get_triangles(bc.tags)].ravel().tolist())
+    face_edges = set(mesh.tri_to_edge[:, itri].ravel().tolist()) & conductors
+    pec_len = round(float(sum(mesh.edge_lengths[e] for e in face_edges)) / scale, 4)
+    ncond = int(np.sum(np.abs(cond[itri]) > 1e6))
+    return (port.impedance_definition, round(area, 15), tuple(np.round(ext, 4).tolist()), mats, pec_len, ncond > 0)
+
+
+def _mesh_key(mw, itri_port) -> tuple:
+    """The 3D mesh of the port face: the ratio of the converged to the 3D-mesh impedance holds while it is the same."""
     nodes = mw.mesh.nodes[:, np.unique(mw.mesh.tris[:, itri_port])]
-    scale = max(float(np.max(np.ptp(nodes, axis=1))), 1e-30)
-    box = np.round(np.concatenate([nodes.min(axis=1), nodes.max(axis=1)]) / scale, 9)
-    area = round(float(np.sum(mw.mesh.areas[itri_port])) / scale ** 2, 6)
-    return (tuple(int(t) for t in port.tags), port.impedance_definition, tuple(box.tolist()), area)
+    return (len(itri_port), hash(np.round(nodes, 12).tobytes()))
+
+
+# [Written by Claude]
+class _Shape:
+    """A cross-section: its refined face and the converged impedance at the frequencies where it was solved."""
+
+    def __init__(self, face: "PortFace"):
+        self.face = face
+        self.anchors: dict[float, list[float]] = {}     # k0 -> converged Z0 per mode
 
 
 # [Written by Claude]
@@ -435,7 +465,14 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
                           cond: np.ndarray, inward_normal: np.ndarray) -> None:
     """Replaces the characteristic impedance of the TEM modes that the modal analysis just found at k0 by the
     converged one of the port face. The mode on the 3D mesh is not changed otherwise; its impedance on the 3D mesh
-    stays available as mode.Z0_mesh."""
+    stays available as mode.Z0_mesh.
+
+    The face is refined once per cross-section (ports with the same cross-section share it). At the other
+    frequencies the ratio of the converged to the 3D-mesh impedance is used: it hardly depends on frequency (100 ohm
+    microstrip, 1 to 20 GHz: 1.096 to 1.090), because it is set by the field at the conductor edges. It is taken
+    from the nearest frequency solved on the refined face, if that lies within a factor 1 + settings.mw_port_zo_fstep
+    and the 3D mesh of the port face has not changed since; otherwise the refined face is solved at this frequency.
+    """
     # the propagating TEM modes, whose Z0 the analysis just computed (evanescent modes have none)
     modes = [m for m in port.available_modes.get(k0, []) if getattr(m, "modetype", None) == "TEM"
              and m.Z0 is not None and not hasattr(m, "Z0_mesh") and abs(np.imag(m.beta)) < abs(np.real(m.beta))]
@@ -446,26 +483,32 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
     if ("V" in kind and not port.voltage_integration_line) or ("I" in kind and not port.current_integration_line):
         return
     settings = mw._settings
-    key = _face_key(mw, port, itri_port)
-    cache = getattr(port, "_zo_faces", None)
-    if cache is None or cache[0] != key:
-        face = PortFace(mw, port, itri_port, er, ur, cond, inward_normal)
-        port._zo_faces = cache = (key, face)
-    face = cache[1]
-    betas = [m.beta for m in modes]
+    shapes = getattr(mw, "_zo_shapes", None)
+    if shapes is None:
+        shapes = mw._zo_shapes = {}
+    skey = _shape_key(mw, port, itri_port, er, cond)
+    shape = shapes.get(skey)
+    if shape is None:
+        shape = shapes[skey] = _Shape(PortFace(mw, port, itri_port, er, ur, cond, inward_normal))
+    port._zo_faces = (skey, shape.face)
+    # ratios of this port on its current 3D face mesh: k0 -> [converged / 3D-mesh Z0]
+    mkey = _mesh_key(mw, itri_port)
+    rcache = getattr(port, "_zo_ratios", None)
+    if rcache is None or rcache[0] != mkey:
+        rcache = port._zo_ratios = (mkey, {})
+    ratios = rcache[1]
+    z3d = [abs(m.Z0) for m in modes]
+    face = shape.face
     z = None
-    # between two solved frequencies closer than fstep: interpolate
-    ks = sorted(face.anchors)
-    lo = [k for k in ks if k <= k0]
-    hi = [k for k in ks if k >= k0]
-    if lo and hi and len(face.anchors[lo[-1]]) == len(modes) == len(face.anchors[hi[0]]):
-        a, b = lo[-1], hi[0]
-        if a == b:
-            z = face.anchors[a]
-        elif b / a <= 1 + settings.mw_port_zo_fstep:
-            w = (k0 - a) / (b - a)
-            z = [(1 - w) * za + w * zb for za, zb in zip(face.anchors[a], face.anchors[b])]
+    if k0 in shape.anchors and len(shape.anchors[k0]) == len(modes):
+        z = shape.anchors[k0]
+    else:
+        near = [k for k in ratios if len(ratios[k]) == len(modes) and max(k, k0) / min(k, k0) <= 1 + settings.mw_port_zo_fstep]
+        if near:
+            ka = min(near, key=lambda k: abs(np.log(k / k0)))
+            z = [r * v for r, v in zip(ratios[ka], z3d)]
     if z is None:
+        betas = [m.beta for m in modes]
         if not face.converged:
             z = face.converge(k0, betas, settings.mw_port_zo_tol, settings.mw_port_zo_max_tris)
             face.converged = all(v is not None for v in z)
@@ -473,12 +516,14 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
                 logger.info(f"Port {port.port_number}: impedance converged on the port face "
                             f"({face.history[-1]['triangles']} triangles): "
                             + ", ".join(f"{v:.4g}" for v in z) + f" ohm ({port.impedance_definition})"
-                            + ", on the 3D mesh " + ", ".join(f"{abs(m.Z0):.4g}" for m in modes) + " ohm")
+                            + ", on the 3D mesh " + ", ".join(f"{v:.4g}" for v in z3d) + " ohm")
         else:
             z = face.solve(k0, betas)["z"]
         if any(v is None for v in z):
             return
-        face.anchors[k0] = list(z)
+        shape.anchors[k0] = list(z)
+    if k0 in shape.anchors:
+        ratios[k0] = [zc / v for zc, v in zip(shape.anchors[k0], z3d)]
     for m, v in zip(modes, z):
         m.Z0_mesh = m.Z0
         m.Z0 = v

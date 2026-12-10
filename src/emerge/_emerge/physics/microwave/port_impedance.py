@@ -904,6 +904,17 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
     nwant = nwant or len(allm)
     numbers = [j + 1 for j, m in enumerate(allm[:nwant]) if getattr(m, "modetype", None) == "TEM"
                and not getattr(m, "_zo_refined", False) and abs(np.imag(m.beta)) < abs(np.real(m.beta))]
+    # modes of (nearly) the same propagation constant (lines in a homogeneous dielectric) mix freely: on another
+    # mesh they come out as other combinations, so neither their impedance nor their terminal voltages can be
+    # matched one by one; they keep the values of the 3D mesh
+    betas_all = [complex(allm[j - 1].beta) for j in numbers]
+    same = [any(i != q and abs(betas_all[i] - betas_all[q]) < 1e-3 * abs(betas_all[i]) for q in range(len(numbers)))
+            for i in range(len(numbers))]
+    if any(same) and not getattr(port, "_zo_same_told", False):
+        port._zo_same_told = True
+        logger.info(f"Port {port.port_number}: modes " + ", ".join(str(j) for j, d in zip(numbers, same) if d)
+                    + " have the same propagation constant; they keep the impedance of the 3D mesh")
+    numbers = [j for j, d in zip(numbers, same) if not d]
     modes = [allm[j - 1] for j in numbers]
     if not modes:
         return

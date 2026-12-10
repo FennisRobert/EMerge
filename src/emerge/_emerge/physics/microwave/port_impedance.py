@@ -416,21 +416,60 @@ class PortFace:
             # the lines in segments fine enough for the refined face (the field is singular at the edge of a
             # conductor where a line may start)
             rec = {"beta": complex(beta), "degenerate": bool(degenerate),
-                   "V": {lk: complex(self._fine(ln, lk).line_integral(fE)) for lk, ln in spec.vlines.items()},
+                   "V": {lk: complex(self._fine(ln, lk, snap=True).line_integral(fE)) for lk, ln in spec.vlines.items()},
                    "I": {lk: complex(self._fine(ln, lk).line_integral(fH.calcHxy)) for lk, ln in spec.ilines.items()}}
             out["modes"].append(rec)
             out["fields"].append(fE)
         return out
 
-    def _fine(self, line, lk):
-        """The line with segments no longer than the smallest edge of the face mesh."""
+    def _fine(self, line, lk, snap: bool = False):
+        """The line with segments no longer than the smallest edge of the face mesh, its ends on the conductors of
+        the refined face for a straight voltage line (snap, see _snap_ends)."""
         cache = getattr(self, "_fine_lines", None)
         if cache is None:
             cache = self._fine_lines = {}
-        n = max(1, int(np.ceil(np.max(np.hypot(np.hypot(line.dxs, line.dys), line.dzs)) / self._hmin)))
-        if (lk, n) not in cache:
-            cache[(lk, n)] = line.subsample(n) if n > 1 else line
-        return cache[(lk, n)]
+        key = (lk, len(self.mesh.p))
+        if key not in cache:
+            ln = self._snap_ends(line) if snap else line
+            n = max(1, int(np.ceil(np.max(np.hypot(np.hypot(ln.dxs, ln.dys), ln.dzs)) / self._hmin)))
+            cache[key] = ln.subsample(n) if n > 1 else ln
+        return cache[key]
+
+    # [Written by Claude]
+    def _snap_ends(self, line):
+        """The line with each end moved onto the nearest conductor edge of the refined face, where that is closer
+        than a fifth of the line. A line from conductor to conductor drawn on the 3D mesh may end on a chord of a
+        curved conductor (for example the middle of a coarse edge of a coax conductor): on the refined face, whose
+        conductor edges follow the curve, such an end lies inside the metal or short of it, and the voltage misses
+        the field next to that conductor. Ends already on a conductor stay where they are."""
+        from ...coord import Line
+        m = self.mesh       # conductor edges of the current triangles (a split edge stays in m.pec)
+        keys = np.array(sorted(k for k in m.pec if any(m.alive[t] for t in m.e2t.get(k, ()))), int).reshape(-1, 2)
+        if len(keys) == 0:
+            return line
+        P = np.array(self.mesh.p)
+        a, b = P[keys[:, 0]], P[keys[:, 1]]
+        ab = b - a
+        L2 = np.maximum(np.sum(ab * ab, axis=1), 1e-300)
+        xs, ys, zs = np.asarray(line.xs), np.asarray(line.ys), np.asarray(line.zs)
+        ends = [np.array([xs[0], ys[0], zs[0]], float), np.array([xs[-1], ys[-1], zs[-1]], float)]
+        length = float(np.linalg.norm(ends[1] - ends[0]))
+        pts = np.stack([xs, ys, zs], axis=1)
+        u = (ends[1] - ends[0]) / max(length, 1e-300)
+        off = (pts - ends[0]) - np.outer((pts - ends[0]) @ u, u)
+        if length == 0 or np.max(np.linalg.norm(off, axis=1)) > 1e-6 * length:      # not a straight line
+            return line
+        moved = False
+        for i, q in enumerate(ends):
+            t = np.clip(np.sum((q - a) * ab, axis=1) / L2, 0.0, 1.0)
+            c = a + t[:, None] * ab
+            d = np.linalg.norm(c - q, axis=1)
+            j = int(np.argmin(d))
+            if 1e-9 * length < d[j] < 0.2 * length:
+                ends[i], moved = c[j], True
+        if not moved:
+            return line
+        return Line.from_points(ends[0], ends[1], len(xs))
 
     def _indicator(self, sol: dict) -> np.ndarray:
         """Recovery estimate of the transverse field error per triangle: the field of each triangle near its corners

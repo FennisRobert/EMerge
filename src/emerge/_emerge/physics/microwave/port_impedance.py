@@ -14,10 +14,10 @@ characteristic impedance of the mode is replaced. The mode on the 3D mesh keeps 
 and its normalization, so the excitation, the absorption and the S-parameters normalized to the port are unchanged
 and fit the 3D mesh; the impedance enters the renormalization to a reference impedance and the reports.
 
-The refined mesh is kept per cross-section (ports with the same cross-section share it) and reused over the passes of
-the adaptive refinement. At other frequencies the impedance on the 3D mesh is scaled by the ratio converged / 3D mesh
-of the nearest solved frequency (it is set by the quasi-static field at the conductor edges and hardly depends on
-frequency); beyond a factor 1 + settings.mw_port_zo_fstep the refined face is solved again (one eigenproblem).
+The face is refined once per cross-section (ports with the same cross-section share it), at the highest frequency of
+the sweep, and reused over the passes of the adaptive refinement. Over frequency the impedance on the 3D mesh is
+multiplied by the ratio converged / 3D mesh, which is computed at the lowest and the highest frequency and in between
+until linear interpolation holds to settings.mw_port_zo_tol / 2 (see _Ratio).
 
 Switched on with settings.mw_port_zo_refine (off by default).
 """
@@ -195,6 +195,40 @@ def _gmsh_projector(mesh, edge_curve: dict):
     return project
 
 
+# [Written by Claude]
+def _eig_near(A, B, solve_ids: np.ndarray, shifts: list[float], kmax2: float) -> tuple[np.ndarray, np.ndarray]:
+    """The modes A x = λ B x (λ = -β²) next to the known λ of the modes (shifts), with one factorization: on the
+    refined face the propagation constants are known to within a few 0.1 %, so a shift-invert Arnoldi search for
+    len(shifts) modes converges in a few iterations. Returns no modes where the search fails (the caller then
+    takes the general boundary mode solver)."""
+    from scipy.sparse.linalg import splu, eigs, LinearOperator, ArpackNoConvergence
+
+    ids = np.asarray(solve_ids)
+    n = ids.shape[0]
+    empty = (np.zeros(0, complex), np.zeros((n, 0), complex))
+    if n < 500:
+        return empty
+    Ar = A.tocsc()[ids][:, ids].tocsc()
+    Br = B.tocsc()[ids][:, ids].tocsc()
+    sigma = float(np.mean(shifts)) * (1 + 1e-3)
+    try:
+        lu = splu((Ar - sigma * Br).tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.01,
+                  options=dict(SymmetricMode=True))
+        op = LinearOperator(Ar.shape, matvec=lambda x: lu.solve(Br @ x), dtype=np.complex128)
+        k = len(shifts)
+        theta, v = eigs(op, k=k, which="LM", ncv=max(2 * k + 1, 8), tol=1e-9)
+    except (RuntimeError, ArpackNoConvergence):
+        return empty
+    lam = sigma + 1.0 / theta
+    keep = np.isfinite(lam) & (-lam.real > 1e-4 * kmax2) & (-lam.real < 2 * kmax2)
+    lam, v = lam[keep], v[:, keep]
+    Ax, Bx = Ar @ v, Br @ v
+    res = np.linalg.norm(Ax - Bx * lam[None, :], axis=0) / (
+        np.linalg.norm(Ax, axis=0) + np.abs(lam) * np.linalg.norm(Bx, axis=0) + 1e-300)
+    ok = res < 1e-6
+    return lam[ok], v[:, ok]
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # the modes of a face and their impedance
 # ---------------------------------------------------------------------------------------------------------------
@@ -284,8 +318,10 @@ class PortFace:
         solve_ids = np.flatnonzero(~pec)
         kmax2 = float(np.real(k0 ** 2 * np.max(er) * np.max(ur)))
         shifts = [-(complex(b) ** 2).real for b in betas]
-        vals, vecs, _ = mw.solveroutine.eig_boundary(A, B, solve_ids, len(betas), shifts, kmax2,
-                                                     None, keep_evanescent=False)
+        vals, vecs = _eig_near(A, B, solve_ids, shifts, kmax2)
+        if vals.shape[0] < len(betas):
+            vals, vecs, _ = mw.solveroutine.eig_boundary(A, B, solve_ids, len(betas), shifts, kmax2,
+                                                         None, keep_evanescent=False)
         found = np.emath.sqrt(-vals)
         found = np.where(np.imag(found) > 0, np.conj(found), found)
         out = {"z": [], "beta": [], "fields": [], "nlf": nlf, "mat": mat, "smesh": smesh}
@@ -457,21 +493,94 @@ class _Shape:
 
     def __init__(self, face: "PortFace"):
         self.face = face
-        self.anchors: dict[float, list[float]] = {}     # k0 -> converged Z0 per mode
+        self.fine: dict[float, list] = {}       # k0 -> converged Z0 per mode
+
+    def z(self, k0: float, betas: list[complex], tol: float, max_tris: int, port) -> list | None:
+        """The converged impedance at k0 (the face is refined at the first frequency asked, see _Ratio)."""
+        if k0 not in self.fine:
+            if not self.face.converged:
+                z = self.face.converge(k0, betas, tol, max_tris)
+                self.face.converged = all(v is not None for v in z)
+                if self.face.converged:
+                    logger.info(f"Port {port.port_number}: impedance converged on the port face at "
+                                f"{k0 * C0 / 2 / np.pi / 1e9:.4g} GHz ({self.face.history[-1]['triangles']} triangles): "
+                                + ", ".join(f"{v:.4g}" for v in z) + f" ohm ({port.impedance_definition})")
+            else:
+                z = self.face.solve(k0, betas)["z"]
+            if any(v is None for v in z):
+                return None
+            self.fine[k0] = list(z)
+        return self.fine[k0]
+
+
+# [Written by Claude]
+class _Ratio:
+    """The ratio converged / 3D-mesh impedance of a port over frequency, on one 3D mesh of its face.
+
+    It is computed at the lowest and the highest frequency and, where linear interpolation between two computed
+    frequencies misses the ratio in their middle by more than tol/2, also in the middle (recursively). Between the
+    computed frequencies it is interpolated linearly. The 3D-mesh impedance at a frequency is that of the unrefined
+    copy of the face (the same triangles, materials and lines as the modal analysis)."""
+
+    def __init__(self, coarse: "PortFace"):
+        self.coarse = coarse
+        self.k: list[float] = []
+        self.r: list[list[float]] = []
+
+    def _at(self, shape: _Shape, k: float, betas, settings, port):
+        zf = shape.z(k, betas, settings.mw_port_zo_tol, settings.mw_port_zo_max_tris, port)
+        if zf is None:
+            return None
+        zc = self.coarse.solve(k, betas)["z"]
+        if any(v is None for v in zc):
+            return None
+        return [a / b for a, b in zip(zf, zc)]
+
+    def build(self, shape: _Shape, kmin: float, kmax: float, k0: float, beta0, settings, port) -> bool:
+        """Computes the ratio over [kmin, kmax]; the modes there are found near beta0 * k / k0."""
+        def betas(k):
+            return [b * k / k0 for b in beta0]
+        tol = settings.mw_port_zo_tol
+        # the face is refined at the highest frequency, where the field is most concentrated
+        pts = {}
+        for k in (kmax, kmin):
+            r = self._at(shape, k, betas(k), settings, port)
+            if r is None:
+                return False
+            pts[k] = r
+        todo = [(kmin, kmax, 0)]
+        while todo:
+            a, b, depth = todo.pop()
+            if b / a < 1.02 or depth > 6:
+                continue
+            m = (a + b) / 2
+            r = self._at(shape, m, betas(m), settings, port)
+            if r is None:
+                return False
+            pts[m] = r
+            guess = [(ra + rb) / 2 for ra, rb in zip(pts[a], pts[b])]
+            if max(abs(g - v) / v for g, v in zip(guess, r)) > tol / 2:
+                todo += [(a, m, depth + 1), (m, b, depth + 1)]
+        self.k = sorted(pts)
+        self.r = [pts[k] for k in self.k]
+        return True
+
+    def __call__(self, k0: float) -> list[float]:
+        return [float(np.interp(k0, self.k, [r[i] for r in self.r])) for i in range(len(self.r[0]))]
 
 
 # [Written by Claude]
 def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.ndarray, ur: np.ndarray,
                           cond: np.ndarray, inward_normal: np.ndarray) -> None:
     """Replaces the characteristic impedance of the TEM modes that the modal analysis just found at k0 by the
-    converged one of the port face. The mode on the 3D mesh is not changed otherwise; its impedance on the 3D mesh
-    stays available as mode.Z0_mesh.
+    converged one. The mode on the 3D mesh is not changed otherwise; its impedance on the 3D mesh stays available as
+    mode.Z0_mesh.
 
-    The face is refined once per cross-section (ports with the same cross-section share it). At the other
-    frequencies the ratio of the converged to the 3D-mesh impedance is used: it hardly depends on frequency (100 ohm
-    microstrip, 1 to 20 GHz: 1.096 to 1.090), because it is set by the field at the conductor edges. It is taken
-    from the nearest frequency solved on the refined face, if that lies within a factor 1 + settings.mw_port_zo_fstep
-    and the 3D mesh of the port face has not changed since; otherwise the refined face is solved at this frequency.
+    Z0 = Z0_3D(k0) * ratio(k0), with the ratio converged / 3D-mesh impedance of _Ratio: refined once per
+    cross-section at the highest frequency (ports with the same cross-section share the face), solved at the lowest
+    and the highest frequency and in between until linear interpolation holds to tol/2. The ratio is set mostly by
+    the field at the conductor edges and changes slowly with frequency (100 ohm microstrip on 0.508 mm: 1.097 at
+    1 GHz, 1.091 at 20 GHz, 1.078 at 60 GHz); the check makes it hold also where it does not.
     """
     # the propagating TEM modes, whose Z0 the analysis just computed (evanescent modes have none)
     modes = [m for m in port.available_modes.get(k0, []) if getattr(m, "modetype", None) == "TEM"
@@ -491,39 +600,18 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
     if shape is None:
         shape = shapes[skey] = _Shape(PortFace(mw, port, itri_port, er, ur, cond, inward_normal))
     port._zo_faces = (skey, shape.face)
-    # ratios of this port on its current 3D face mesh: k0 -> [converged / 3D-mesh Z0]
-    mkey = _mesh_key(mw, itri_port)
-    rcache = getattr(port, "_zo_ratios", None)
-    if rcache is None or rcache[0] != mkey:
-        rcache = port._zo_ratios = (mkey, {})
-    ratios = rcache[1]
-    z3d = [abs(m.Z0) for m in modes]
-    face = shape.face
-    z = None
-    if k0 in shape.anchors and len(shape.anchors[k0]) == len(modes):
-        z = shape.anchors[k0]
-    else:
-        near = [k for k in ratios if len(ratios[k]) == len(modes) and max(k, k0) / min(k, k0) <= 1 + settings.mw_port_zo_fstep]
-        if near:
-            ka = min(near, key=lambda k: abs(np.log(k / k0)))
-            z = [r * v for r, v in zip(ratios[ka], z3d)]
-    if z is None:
-        betas = [m.beta for m in modes]
-        if not face.converged:
-            z = face.converge(k0, betas, settings.mw_port_zo_tol, settings.mw_port_zo_max_tris)
-            face.converged = all(v is not None for v in z)
-            if face.converged:
-                logger.info(f"Port {port.port_number}: impedance converged on the port face "
-                            f"({face.history[-1]['triangles']} triangles): "
-                            + ", ".join(f"{v:.4g}" for v in z) + f" ohm ({port.impedance_definition})"
-                            + ", on the 3D mesh " + ", ".join(f"{v:.4g}" for v in z3d) + " ohm")
-        else:
-            z = face.solve(k0, betas)["z"]
-        if any(v is None for v in z):
+    # the frequency range: the sweep, widened to k0
+    ks = [2 * np.pi * f / C0 for f in mw.frequencies] + [k0]
+    kmin, kmax = min(ks), max(ks)
+    mkey = (_mesh_key(mw, itri_port), len(modes))
+    ratio = getattr(port, "_zo_ratio", None)
+    if ratio is None or ratio[0] != mkey or not (ratio[1].k[0] <= k0 * (1 + 1e-9) and k0 <= ratio[1].k[-1] * (1 + 1e-9)):
+        r = _Ratio(PortFace(mw, port, itri_port, er, ur, cond, inward_normal))
+        if not r.build(shape, kmin, kmax, k0, [m.beta for m in modes], settings, port):
             return
-        shape.anchors[k0] = list(z)
-    if k0 in shape.anchors:
-        ratios[k0] = [zc / v for zc, v in zip(shape.anchors[k0], z3d)]
-    for m, v in zip(modes, z):
+        port._zo_ratio = ratio = (mkey, r)
+        logger.info(f"Port {port.port_number}: converged / 3D-mesh impedance "
+                    + ", ".join(f"{k * C0 / 2 / np.pi / 1e9:.4g} GHz {v[0]:.4f}" for k, v in zip(r.k, r.r)))
+    for m, f in zip(modes, ratio[1](k0)):
         m.Z0_mesh = m.Z0
-        m.Z0 = v
+        m.Z0 = abs(m.Z0) * f

@@ -60,18 +60,13 @@ class Settings:
         # changed, only Z0, which sets the reference impedance (renormalization, Touchstone).
 
         # [Written by Claude]
-        self.mw_port_zo_tol: float = 0.005
+        self.mw_port_zo_tol: float = 0.003
         # Relative change of Z0 over two refinement steps (about twice the triangles) below which Z0 counts as
-        # converged (at two steps in a row).
+        # converged (at two steps in a row); also the accuracy of the frequency interpolation of the correction.
 
         # [Written by Claude]
         self.mw_port_zo_max_tris: int = 60000
         # Maximum number of triangles of the refined 2D port mesh.
-
-        # [Written by Claude]
-        self.mw_port_zo_fstep: float = 1.0
-        # At a frequency within a factor (1 + mw_port_zo_fstep) of one solved on the refined port mesh, Z0 is the
-        # 3D-mesh Z0 times the ratio converged / 3D-mesh of that frequency; further away the refined mesh is solved.
 
         self.sim_symmetry_limit: float = 0.02
         # Threshold for the symmetry handling of direct solvers. This ratio defines the maximum allowed

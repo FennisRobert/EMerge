@@ -46,6 +46,7 @@ def _microstrip(refine: bool, definition: str, freq: float = 1e9):
     lay.generate_air(10 * h)
     sim.commit_geometry()
     sim.mw.set_frequency(freq)
+    freq = freq[0] if isinstance(freq, list) else freq
     sim.mw.set_resolution(0.25)
     sim.mesher.set_face_size(face, 0.5 * mm)
     sim.mesher.set_boundary_size(traces, 0.5 * mm)
@@ -84,17 +85,21 @@ def test_only_the_impedance_changes():
     assert not hasattr(off, "Z0_mesh")
 
 
-def test_refined_face_is_reused_at_other_frequencies():
-    sim, port, _ = _microstrip(True, "PI")
-    face = port._zo_faces[1]
-    steps = len(face.history)
-    shape = sim.mw._zo_shapes[port._zo_faces[0]]
-    sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=1.5e9)   # within mw_port_zo_fstep: ratio, no solve
-    assert len(shape.anchors) == 1
-    sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=5e9)     # further: one solve on the refined face
-    assert len(shape.anchors) == 2
-    assert port._zo_faces[1] is face
-    assert len(face.history) == steps
+def test_ratio_over_the_sweep_is_checked():
+    # the ratio converged / 3D mesh is computed at both ends of the sweep and where interpolation would miss it;
+    # Z0 at a frequency in between matches a face converged at that frequency
+    sim, port, _ = _microstrip(True, "PV", freq=[1e9, 40e9])
+    r = port._zo_ratio[1]
+    assert r.k[0] == pytest.approx(2 * np.pi * 1e9 / 299792458) and len(r.k) >= 3
+    steps = len(port._zo_faces[1].history)
+    k = 2 * np.pi * 15e9 / 299792458
+    sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=15e9)
+    z = port.get_modes(k)[0].Z0
+    assert len(port._zo_faces[1].history) == steps          # no new refinement
+    sim.mw._zo_shapes = {}
+    port._zo_ratio = None
+    sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=15e9)
+    assert z == pytest.approx(port.get_modes(k)[0].Z0, rel=0.006)
 
 
 def test_ports_with_the_same_cross_section_share_the_face():

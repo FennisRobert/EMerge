@@ -277,6 +277,48 @@ def shortest_path(xyz1: np.ndarray, xyz2: np.ndarray, Npts: int) -> np.ndarray:
     return path
 
 
+# [Written by Claude]
+def centre_voltage_path(mesh: "Mesh3D", itri_port: np.ndarray, island1: list[int], island2: list[int],
+                        rel_tol: float = 0.02, nsub: int = 8) -> np.ndarray:
+    """The voltage path between two port conductors: from the middle of the side of conductor 1 that faces
+    conductor 2 straight to the nearest point of conductor 2 (for a microstrip: from the middle of the trace down to
+    the ground). The plain shortest path between the conductor nodes starts at an arbitrary node of that side,
+    often at the edge of the trace, where the field is singular, and its voltage depends on the mesh.
+
+    Args:
+        mesh (Mesh3D): The mesh
+        itri_port (np.ndarray): The triangles of the port face
+        island1 (list[int]): The nodes of conductor 1 (the start, positive)
+        island2 (list[int]): The nodes of conductor 2
+        rel_tol (float): Points of conductor 1 within (1 + rel_tol) of the smallest distance face conductor 2
+        nsub (int): Points per conductor edge
+
+    Returns:
+        np.ndarray: The start and end point of the path, shape (3, 2)
+    """
+    from scipy.spatial import cKDTree
+
+    edges = np.unique(mesh.tri_to_edge[:, np.asarray(itri_port)].ravel())
+
+    def sample(island: list[int], n: int = nsub) -> np.ndarray:
+        nodes = set(int(n) for n in island)
+        e = [i for i in edges if int(mesh.edges[0, i]) in nodes and int(mesh.edges[1, i]) in nodes]
+        if not e:
+            return mesh.nodes[:, list(nodes)]
+        a, b = mesh.nodes[:, mesh.edges[0, e]], mesh.nodes[:, mesh.edges[1, e]]
+        t = np.linspace(0, 1, n + 1)
+        return (a[:, :, None] * (1 - t) + b[:, :, None] * t).reshape(3, -1)
+
+    p1, p2 = sample(island1), sample(island2, 4 * nsub)
+    tree2 = cKDTree(p2.T)
+    d, _ = tree2.query(p1.T)
+    facing = p1[:, d <= d.min() * (1 + rel_tol) + 1e-15]
+    centre = facing.mean(axis=1, keepdims=True)
+    start = facing[:, np.argmin(np.linalg.norm(facing - centre, axis=0))]
+    _, i2 = tree2.query(start)
+    return np.stack([start, p2[:, i2]], axis=1)
+
+
 def construct_pec_contour(
     mesh: "Mesh3D",
     surface_tri_ids: np.ndarray,
@@ -2250,7 +2292,7 @@ class Microwave3D(GenericPhysics3D):
 
                         nodes1 = self.mesh.nodes[:, island_group_1]
                         nodes2 = self.mesh.nodes[:, island_group_2]
-                        path = shortest_path(nodes1, nodes2, 2)
+                        path = centre_voltage_path(self.mesh, itri_port, island_group_1, island_group_2)
                         line = Line.from_points(path[:, 0], path[:, 1], 101)
                         port.voltage_integration_line.append(line)
 

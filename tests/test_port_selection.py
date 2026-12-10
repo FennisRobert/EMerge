@@ -68,6 +68,16 @@ def test_quasi_tem_mode_with_forced_tem():
     em.cleanup()
 
 
+def test_voltage_path_starts_in_the_middle_of_the_trace():
+    # The trace runs along x, centred on y = 0: the path goes straight down from its middle, not from its edge
+    # (where the field is singular), also when the trace is the negative terminal.
+    for swap in (False, True):
+        port, _ = _microstrip_port("TEM", swap=swap)
+        line = np.array(port.voltage_integration_line[0].cmid)
+        assert np.all(np.abs(line[1, [0, -1]]) < 0.01 * mm), line[:, [0, -1]]
+        em.cleanup()
+
+
 def test_set_terminals_sets_the_sign_with_two_conductors():
     port, k0 = _microstrip_port("TEM")
     z0 = port.get_modes(k0)[0].Z0

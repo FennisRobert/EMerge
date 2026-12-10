@@ -469,10 +469,10 @@ class PortFace:
 # entry from Microwave3D.modal_analysis
 # ---------------------------------------------------------------------------------------------------------------
 def _shape_key(mw, port, itri_port, er: np.ndarray, cond: np.ndarray) -> tuple:
-    """The cross-section of a port face, independent of where it lies, how it is turned and how it is meshed: its
-    area, the principal second moments of area, the area share of each material and the length of its conductor
-    edges (rounded). Ports with the same cross-section (both ends of a line) share one refined face, also over the
-    passes of the adaptive refinement."""
+    """A port face independent of how it is meshed: its area, the principal second moments of area, the area share
+    of each material, the length of its conductor edges, its centroid, normal and integration lines (rounded). The
+    refined face is kept under this key over the passes of the adaptive refinement (and on disk over runs, see
+    settings.mw_port_zo_cache_dir)."""
     mesh = mw.mesh
     itri = np.asarray(itri_port)
     P = mesh.nodes[:, mesh.tris[:, itri]]                   # (3, 3 corners, M)
@@ -498,7 +498,17 @@ def _shape_key(mw, port, itri_port, er: np.ndarray, cond: np.ndarray) -> tuple:
 
     def r3(x):
         return float(f"{x:.3g}")
-    return (port.impedance_definition, r3(area), tuple(r3(m) for m in mom), mats, r3(pec_len), ncond > 0)
+    # where the face lies and its lines (the refined face is a mesh in place, and the impedance depends on the lines)
+    grid = 1e-3 * np.sqrt(r3(area))
+
+    def at(x):
+        return tuple(int(v) for v in np.round(np.asarray(x, float) / grid))
+    n = np.asarray(port.cs._basis, float)[:, 2]
+    lines = []
+    for ln in list(port.voltage_integration_line or [])[:1] + list(port.current_integration_line or [])[:1]:
+        lines.append(at([ln.xs[0], ln.ys[0], ln.zs[0]]) + at([ln.xs[-1], ln.ys[-1], ln.zs[-1]]))
+    return (port.impedance_definition, r3(area), tuple(r3(m) for m in mom), mats, r3(pec_len), ncond > 0,
+            at(c.ravel()), tuple(np.round(n, 3).tolist()), tuple(lines))
 
 
 def _mesh_key(mw, itri_port) -> tuple:
@@ -513,12 +523,71 @@ _SHAPES: dict[tuple, "_Shape"] = {}
 
 
 # [Written by Claude]
+def _cache_file(settings, skey) -> str | None:
+    import hashlib
+    import os
+    d = getattr(settings, "mw_port_zo_cache_dir", "") or ""
+    if not d:
+        return None
+    return os.path.join(d, "zo_" + hashlib.sha1(repr(skey).encode()).hexdigest()[:20] + ".npz")
+
+
+# [Written by Claude]
+def _save_shape(path: str, shape: "_Shape", skey, tol: float) -> None:
+    """The converged face and its impedances, without pickles (np.savez with plain arrays), written atomically."""
+    import json
+    import os
+    f = shape.face
+    m = f.mesh
+    nodes, tris, mat = m.arrays()
+    pec = np.array(sorted(m.pec), int).reshape(-1, 2)
+    ks = sorted(shape.fine)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp.npz"
+        np.savez(tmp, key=np.array(repr(skey)), tol=np.array(tol), nodes=nodes, tris=tris, mat=mat, pec=pec,
+                 er0=f.er0, ur0=f.ur0, cond0=f.cond0, pec_mat=f.pec_mat,
+                 history=np.array(json.dumps(f.history)), k=np.array(ks, float),
+                 z=np.array([shape.fine[k] for k in ks], float).reshape(len(ks), -1))
+        os.replace(tmp, path)
+    except OSError as err:
+        logger.debug(f"port impedance cache not written ({err})")
+
+
+# [Written by Claude]
+def _load_shape(path: str, face: "PortFace", skey, tol: float) -> "_Shape | None":
+    """A face converged in an earlier run with the same key, at a tolerance at least as tight as tol."""
+    import json
+    import os
+    if not os.path.isfile(path):
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as d:
+            if str(d["key"]) != repr(skey) or float(d["tol"]) > tol * (1 + 1e-9):
+                return None
+            face.mesh = _Bisection(d["nodes"], d["tris"], d["mat"], {tuple(int(v) for v in e) for e in d["pec"]}, {})
+            face.er0, face.ur0, face.cond0, face.pec_mat = d["er0"], d["ur0"], d["cond0"], d["pec_mat"]
+            face.history = json.loads(str(d["history"]))
+            face.converged = True
+            shape = _Shape(face)
+            shape.fine = {float(k): [float(v) for v in z] for k, z in zip(d["k"], d["z"])}
+    except Exception as err:  # noqa: BLE001  (a damaged or old file: converge anew)
+        logger.debug(f"port impedance cache not read ({err})")
+        return None
+    shape.tol = float(tol)
+    return shape
+
+
+# [Written by Claude]
 class _Shape:
     """A cross-section: its refined face and the converged impedance at the frequencies where it was solved."""
 
     def __init__(self, face: "PortFace"):
         self.face = face
         self.fine: dict[float, list] = {}       # k0 -> converged Z0 per mode
+        self.file: str | None = None            # the disk cache (settings.mw_port_zo_cache_dir)
+        self.key = None
+        self.tol = None
 
     def z(self, k0: float, betas: list[complex], tol: float, max_tris: int, port) -> list | None:
         """The converged impedance at k0 (the face is refined at the first frequency asked, see _Ratio)."""
@@ -535,6 +604,8 @@ class _Shape:
             if any(v is None for v in z):
                 return None
             self.fine[k0] = list(z)
+            if self.file and self.face.converged:
+                _save_shape(self.file, self, self.key, tol)
         return self.fine[k0]
 
 
@@ -629,8 +700,20 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
     settings = mw._settings
     skey = _shape_key(mw, port, itri_port, er, cond)
     shape = _SHAPES.get(skey)
+    if shape is not None and shape.tol is not None and shape.tol > settings.mw_port_zo_tol * (1 + 1e-9):
+        shape = None                    # converged to a looser tolerance than asked for now
     if shape is None:
-        shape = _SHAPES[skey] = _Shape(PortFace(mw, port, itri_port, er, ur, cond, inward_normal))
+        face = PortFace(mw, port, itri_port, er, ur, cond, inward_normal)
+        path = _cache_file(settings, skey)
+        shape = _load_shape(path, face, skey, settings.mw_port_zo_tol) if path else None
+        if shape is not None:
+            logger.info(f"Port {port.port_number}: converged port face taken from the cache "
+                        f"({face.history[-1]['triangles'] if face.history else '?'} triangles)")
+        else:
+            shape = _Shape(face)
+            shape.tol = settings.mw_port_zo_tol
+        shape.file, shape.key = path, skey
+        _SHAPES[skey] = shape
         while len(_SHAPES) > 32:
             _SHAPES.pop(next(iter(_SHAPES)))
     elif shape.face.mw is not mw or shape.face.port is not port:

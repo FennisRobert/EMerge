@@ -32,11 +32,14 @@ def _coax(refine: bool, definition: str):
     return sim, port, port.get_modes(k0)[0]
 
 
-def _microstrip(refine: bool, definition: str, freq: float = 1e9):
+def _microstrip(refine: bool, definition: str, freq: float = 1e9, cache_dir: str = "", tol: float | None = None):
     """A 50 ohm microstrip on 0.508 mm (er 3.66) in a box, its port face meshed with 0.5 mm."""
     h, w = 0.508, 1.1
     sim = em.Simulation("mszo")
     sim.settings.mw_port_zo_refine = refine
+    sim.settings.mw_port_zo_cache_dir = cache_dir
+    if tol is not None:
+        sim.settings.mw_port_zo_tol = tol
     lay = em.geo.PCB(h, unit=mm, material=em.Material(er=3.66), layers=2)
     lay.new(0, 0, w, (1, 0), trace_layer=1).store("p1").straight(10, w)
     face = lay.modal_port(lay.load("p1"), 1, height=10 * h, width=24 * h)
@@ -103,35 +106,26 @@ def test_ratio_over_the_sweep_is_checked():
     assert z == pytest.approx(port.get_modes(k)[0].Z0, rel=0.006)
 
 
-def test_ports_with_the_same_cross_section_share_the_face():
+def test_converged_face_is_kept_over_analyses_and_runs(tmp_path):
+    # in one process the converged face is kept for the next analysis of the same port (the passes of an adaptive
+    # refinement), and with mw_port_zo_cache_dir also over runs; a port elsewhere gets its own face
     from emerge._emerge.physics.microwave import port_impedance
     port_impedance._SHAPES.clear()
-    h, w, f = 0.508, 1.1, 1e9
-    sim = em.Simulation("mszo2")
-    sim.settings.mw_port_zo_refine = True
-    lay = em.geo.PCB(h, unit=mm, material=em.Material(er=3.66), layers=2)
-    lay.new(0, 0, w, (1, 0), trace_layer=1).store("p1").straight(10, w).store("p2")
-    f1 = lay.modal_port(lay.load("p1"), 1, height=10 * h, width=24 * h)
-    f2 = lay.modal_port(lay.load("p2"), 2, height=10 * h, width=24 * h)
-    traces = lay.compile_paths(True)
-    lay.determine_bounds(leftmargin=0, topmargin=12 * h, rightmargin=0, bottommargin=12 * h)
-    lay.generate_pcb(True, merge=True)
-    lay.generate_air(10 * h)
-    sim.commit_geometry()
-    sim.mw.set_frequency(f)
-    sim.mw.set_resolution(0.25)
-    sim.mesher.set_boundary_size(traces, 0.5 * mm)
-    sim.generate_mesh()
-    p1 = sim.mw.bc.WavePort(f1, 1)
-    p2 = sim.mw.bc.WavePort(f2, 2)
-    sim.mw.bc.PEC(traces)
-    k0 = 2 * np.pi * f / 299792458
-    sim.mw.modal_analysis(p1, 1, direct=False, TEM=True, freq=f)
-    steps = len(p1._zo_faces[1].history)
-    sim.mw.modal_analysis(p2, 1, direct=False, TEM=True, freq=f)
-    assert p2._zo_faces[1].mesh is p1._zo_faces[1].mesh
-    assert len(p2._zo_faces[1].history) == steps
-    assert p2.get_modes(k0)[0].Z0 == pytest.approx(p1.get_modes(k0)[0].Z0, rel=1e-9)
+    em.cleanup()
+    sim, port, m = _microstrip(True, "PV", cache_dir=str(tmp_path))
+    z, steps = m.Z0, len(port._zo_faces[1].history)
+    assert steps > 0 and len(list(tmp_path.glob("zo_*.npz"))) == 1
+    # a new run: nothing in memory, the face comes from the disk
+    port_impedance._SHAPES.clear()
+    em.cleanup()
+    sim2, port2, m2 = _microstrip(True, "PV", cache_dir=str(tmp_path))
+    assert port2._zo_faces[1].converged and len(port2._zo_faces[1].history) == steps
+    assert m2.Z0 == pytest.approx(z, rel=1e-9)
+    # a tighter tolerance than the cached face: converged anew
+    port_impedance._SHAPES.clear()
+    em.cleanup()
+    sim3, port3, m3 = _microstrip(True, "PV", cache_dir=str(tmp_path), tol=0.001)
+    assert port3._zo_faces[1].history[-1]["triangles"] > port._zo_faces[1].history[-1]["triangles"]
 
 
 def test_face_solved_differently_takes_the_converged_impedance_directly():

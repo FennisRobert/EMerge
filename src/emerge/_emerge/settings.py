@@ -68,6 +68,11 @@ class Settings:
         self.mw_port_zo_max_tris: int = 60000
         # Maximum number of triangles of the refined 2D port mesh.
 
+        # [Written by Claude]
+        self.mw_port_zo_cache_dir: str = ""
+        # Folder in which converged port faces are kept over runs (one small .npz per port face, keyed by its
+        # cross-section, place, lines and materials). Empty: only within one process.
+
         self.sim_symmetry_limit: float = 0.02
         # Threshold for the symmetry handling of direct solvers. This ratio defines the maximum allowed
         # ratio between the highest Sparse matrix entry and the difference between any two items ij and ji:

@@ -199,14 +199,15 @@ def _gmsh_projector(mesh, edge_curve: dict):
 def _eig_near(A, B, solve_ids: np.ndarray, shifts: list[float], kmax2: float) -> tuple[np.ndarray, np.ndarray]:
     """The modes A x = λ B x (λ = -β²) next to the known λ of the modes (shifts), with one factorization: on the
     refined face the propagation constants are known to within a few 0.1 %, so a shift-invert Arnoldi search for
-    len(shifts) modes converges in a few iterations. Returns no modes where the search fails (the caller then
+    len(shifts) modes converges in a few iterations (also on the unrefined face, where the shifts are its own
+    modes). Returns no modes where the search fails (the caller then
     takes the general boundary mode solver)."""
     from scipy.sparse.linalg import splu, eigs, LinearOperator, ArpackNoConvergence
 
     ids = np.asarray(solve_ids)
     n = ids.shape[0]
     empty = (np.zeros(0, complex), np.zeros((n, 0), complex))
-    if n < 500:
+    if n < 3 * len(shifts) + 10:
         return empty
     Ar = A.tocsc()[ids][:, ids].tocsc()
     Br = B.tocsc()[ids][:, ids].tocsc()
@@ -216,7 +217,7 @@ def _eig_near(A, B, solve_ids: np.ndarray, shifts: list[float], kmax2: float) ->
                   options=dict(SymmetricMode=True))
         op = LinearOperator(Ar.shape, matvec=lambda x: lu.solve(Br @ x), dtype=np.complex128)
         k = len(shifts)
-        theta, v = eigs(op, k=k, which="LM", ncv=max(2 * k + 1, 8), tol=1e-9)
+        theta, v = eigs(op, k=k, which="LM", ncv=min(n - 1, max(2 * k + 1, 8)), tol=1e-9)
     except (RuntimeError, ArpackNoConvergence):
         return empty
     lam = sigma + 1.0 / theta
@@ -276,6 +277,16 @@ class PortFace:
                                _gmsh_projector(mesh, edge_curve))
         self.history: list[dict] = []
         self.converged = False
+
+    def rebind(self, new: "PortFace") -> "PortFace":
+        """This refined face for another simulation or port of the same cross-section: the mesh, its materials and
+        the refinement history move to new (built for the new model), which takes the new model's integration lines
+        and solver; this face lets go of its old model."""
+        new.mesh, new.er0, new.ur0, new.cond0, new.pec_mat = self.mesh, self.er0, self.ur0, self.cond0, self.pec_mat
+        new.history, new.converged = self.history, self.converged
+        if new.mw is not self.mw:
+            new.mesh.project = None      # the gmsh model of the old simulation is gone
+        return new
 
     # -----------------------------------------------------------------------------------------------------------
     def _materials(self, mat: np.ndarray, k0: float):
@@ -458,33 +469,47 @@ class PortFace:
 # entry from Microwave3D.modal_analysis
 # ---------------------------------------------------------------------------------------------------------------
 def _shape_key(mw, port, itri_port, er: np.ndarray, cond: np.ndarray) -> tuple:
-    """The cross-section of a port face, independent of where it lies and how it is turned: its area, the principal
-    extents of its nodes, the area share of each material and the length of its conductor edges. Ports with the same
-    cross-section (both ends of a line) share one refined face."""
+    """The cross-section of a port face, independent of where it lies, how it is turned and how it is meshed: its
+    area, the principal second moments of area, the area share of each material and the length of its conductor
+    edges (rounded). Ports with the same cross-section (both ends of a line) share one refined face, also over the
+    passes of the adaptive refinement."""
     mesh = mw.mesh
     itri = np.asarray(itri_port)
-    nodes = mesh.nodes[:, np.unique(mesh.tris[:, itri])]
-    area = float(np.sum(mesh.areas[itri]))
-    scale = np.sqrt(area)
-    centred = (nodes - nodes.mean(axis=1, keepdims=True)) / scale
-    ext = np.sort(np.linalg.eigvalsh(centred @ centred.T / centred.shape[1]))
+    P = mesh.nodes[:, mesh.tris[:, itri]]                   # (3, 3 corners, M)
+    a = mesh.areas[itri]
+    area = float(np.sum(a))
+    g = P.mean(axis=1)                                      # (3, M)
+    c = (g * a).sum(axis=1, keepdims=True) / area
+    d = g - c
+    J = (d * a) @ d.T
+    for k in range(3):
+        e = P[:, k, :] - g
+        J += (e * a) @ e.T / 12
+    mom = np.sort(np.linalg.eigvalsh(J))[1:] / area ** 2   # the in-plane moments (the normal one is 0)
     eps = np.round(np.real(er[0, 0, itri]), 6)
-    mats = tuple(sorted((float(e), round(float(np.sum(mesh.areas[itri][eps == e])) / area, 4))
-                        for e in np.unique(eps)))
+    mats = tuple(sorted((float(e), round(float(np.sum(a[eps == e])) / area, 3)) for e in np.unique(eps)))
     conductors = set()
     for bc in mw.bc.get_conductors():
         if len(bc.tags) > 0:
             conductors.update(mesh.tri_to_edge[:, mesh.get_triangles(bc.tags)].ravel().tolist())
     face_edges = set(mesh.tri_to_edge[:, itri].ravel().tolist()) & conductors
-    pec_len = round(float(sum(mesh.edge_lengths[e] for e in face_edges)) / scale, 4)
+    pec_len = float(sum(mesh.edge_lengths[e] for e in face_edges)) / np.sqrt(area)
     ncond = int(np.sum(np.abs(cond[itri]) > 1e6))
-    return (port.impedance_definition, round(area, 15), tuple(np.round(ext, 4).tolist()), mats, pec_len, ncond > 0)
+
+    def r3(x):
+        return float(f"{x:.3g}")
+    return (port.impedance_definition, r3(area), tuple(r3(m) for m in mom), mats, r3(pec_len), ncond > 0)
 
 
 def _mesh_key(mw, itri_port) -> tuple:
     """The 3D mesh of the port face: the ratio of the converged to the 3D-mesh impedance holds while it is the same."""
     nodes = mw.mesh.nodes[:, np.unique(mw.mesh.tris[:, itri_port])]
     return (len(itri_port), hash(np.round(nodes, 12).tobytes()))
+
+
+# The refined faces by cross-section, kept over simulations of one process (the passes of an adaptive refinement may
+# each set up the model anew); the oldest are dropped beyond 32.
+_SHAPES: dict[tuple, "_Shape"] = {}
 
 
 # [Written by Claude]
@@ -592,13 +617,14 @@ def refine_port_impedance(mw, port, k0: float, itri_port: np.ndarray, er: np.nda
     if ("V" in kind and not port.voltage_integration_line) or ("I" in kind and not port.current_integration_line):
         return
     settings = mw._settings
-    shapes = getattr(mw, "_zo_shapes", None)
-    if shapes is None:
-        shapes = mw._zo_shapes = {}
     skey = _shape_key(mw, port, itri_port, er, cond)
-    shape = shapes.get(skey)
+    shape = _SHAPES.get(skey)
     if shape is None:
-        shape = shapes[skey] = _Shape(PortFace(mw, port, itri_port, er, ur, cond, inward_normal))
+        shape = _SHAPES[skey] = _Shape(PortFace(mw, port, itri_port, er, ur, cond, inward_normal))
+        while len(_SHAPES) > 32:
+            _SHAPES.pop(next(iter(_SHAPES)))
+    elif shape.face.mw is not mw or shape.face.port is not port:
+        shape.face = shape.face.rebind(PortFace(mw, port, itri_port, er, ur, cond, inward_normal))
     port._zo_faces = (skey, shape.face)
     # the frequency range: the sweep, widened to k0
     ks = [2 * np.pi * f / C0 for f in mw.frequencies] + [k0]

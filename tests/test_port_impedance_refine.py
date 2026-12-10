@@ -96,13 +96,16 @@ def test_ratio_over_the_sweep_is_checked():
     sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=15e9)
     z = port.get_modes(k)[0].Z0
     assert len(port._zo_faces[1].history) == steps          # no new refinement
-    sim.mw._zo_shapes = {}
+    from emerge._emerge.physics.microwave import port_impedance
+    port_impedance._SHAPES.clear()
     port._zo_ratio = None
     sim.mw.modal_analysis(port, 1, direct=False, TEM=True, freq=15e9)
     assert z == pytest.approx(port.get_modes(k)[0].Z0, rel=0.006)
 
 
 def test_ports_with_the_same_cross_section_share_the_face():
+    from emerge._emerge.physics.microwave import port_impedance
+    port_impedance._SHAPES.clear()
     h, w, f = 0.508, 1.1, 1e9
     sim = em.Simulation("mszo2")
     sim.settings.mw_port_zo_refine = True
@@ -126,6 +129,6 @@ def test_ports_with_the_same_cross_section_share_the_face():
     sim.mw.modal_analysis(p1, 1, direct=False, TEM=True, freq=f)
     steps = len(p1._zo_faces[1].history)
     sim.mw.modal_analysis(p2, 1, direct=False, TEM=True, freq=f)
-    assert p2._zo_faces[1] is p1._zo_faces[1]
-    assert len(p1._zo_faces[1].history) == steps
+    assert p2._zo_faces[1].mesh is p1._zo_faces[1].mesh
+    assert len(p2._zo_faces[1].history) == steps
     assert p2.get_modes(k0)[0].Z0 == pytest.approx(p1.get_modes(k0)[0].Z0, rel=1e-9)

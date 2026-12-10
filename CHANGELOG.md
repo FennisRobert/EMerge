@@ -1,5 +1,122 @@
 # Changelog
 
+## 3.0.10 — changes since 3.0.9
+
+### New features
+
+- **`pip install emerge[corvid]`** installs the CORVID iterative solver (`corvid-solver` 0.5.3 or later, wheels
+  for macOS, Linux and Windows). Select it with `model.set_solver(em.solvers.Corvid)` or
+  `model.mw.set_method("iterative")`. CORVID factors only the first-order (Whitney) part of the system, about a
+  fifth of the unknowns, and solves the full second-order system iteratively on top of it, so it needs far less
+  memory than a direct solve. On four demo models (0.15M to 1.25M unknowns, `frequency_groups=1`, 8 threads) the
+  peak memory of the whole run was 20 to 69 % lower than with SPARTA, with S-parameters within 2·10⁻⁷ of it.
+  SPARTA stays the default: it is usually faster when a model fits in memory. The README has a new CORVID section.
+
+## 3.0.9 — changes since 3.0.8
+
+### Changed behaviour
+
+- **Lumped port S-parameters are power waves** (Kurokawa), also for a complex `Z0`. For a real `Z0` the
+  definition is unchanged. For a complex `Z0`, S11 is now zero at conjugate match, 1 − |S11|² is the power the
+  structure accepts, and `renormalise_s` gives correct results. Before, S11 was the voltage reflection coefficient
+  (Zin − Z0)/(Zin + Z0). S-parameters of lumped ports with a complex `Z0` therefore differ from 3.0.8.
+- **A lumped port with a complex `Z0` delivers its port power.** Its source voltage was set from √(2 P Z0) with
+  the complex `Z0`, so the available power was P·|Z0|/Re(Z0): 1.14 W instead of 1 W for 73 ± 40j Ω. The source is
+  now 2·√(2 P Re Z0). A `Z0` with a real part ≤ 0 raises an error.
+- **The port voltage of a lumped port is a width weighted mean.** It averages the voltage along lines across the
+  port. The lines at the corners of a rectangular port were missed (an exact floating point comparison) and every
+  line had the same weight, so a mesh refined near the edges biased the voltage (about 1 % on a dipole feed).
+  Each line now has the weight of its part of the port edge. Lumped port S-parameters change slightly
+  (≈ 0.1–0.5 % in |S11| on the tested dipole).
+- **Gain is relative to the incident power.** `EHFieldFF.gain` divided the far field by the field of 1 W
+  isotropic, so a port with `power=2` gave 3 dB more gain. Far fields now carry the incident power of the
+  excitation (`EHFieldFF.Pinc`, Σ |c|² P over the excited ports, from the new `MWField.incident_power`), and the
+  gain is relative to it: the realized gain. This needs emsutil with `EHFieldFF.Pinc`; with an older emsutil the
+  gain is relative to 1 W as before. A `ModalPort` now records `Pout = 1` in the result data, because its modes
+  are always normalized to 1 W.
+
+### Bug fixes
+
+- **Lumped ports with a complex `Z0` gave wrong S-parameters and impedances**, most visibly on antennas (e.g. a
+  dipole fed with 73 + 40j Ω). Besides the two causes above, the S-parameter caps (`mw_cap_sp_single`,
+  `mw_cap_sp_col`, on by default) assume power waves: a voltage reflection coefficient above 1 (possible for a
+  complex `Z0`) was scaled down. A short dipole driven from 73 + 40j Ω read as Zin = 380 − 254j Ω instead of
+  10 − 457j Ω.
+- **`pcb.lumped_port(..., impedance=...)` ignored the impedance**: the port was always 50 Ω. A `LumpedPort`
+  on a PCB lumped port face now takes the impedance of the face unless `Z0` is given.
+- **S-parameters between lumped ports with a different `power`** were relative to the power of the receiving
+  port instead of the driven port.
+- **`uv add emerge[cudss]` failed on Windows**: `nvidia-cublas-cu12` 12.9.3.13 has no Windows wheel, and uv
+  resolves one version for all platforms (pip, which resolves for the current platform only, was not affected). The `cudss` extras now exclude that version on Windows
+  and install the CUDA packages on Linux and Windows only (there are no macOS wheels).
+
+## 3.0.8 — changes since 3.0.7
+
+### New features
+
+- **SPARTA is installed with EMerge** on macOS, Windows (x86-64) and Linux (x86-64 and ARM64), the platforms
+  with SPARTA wheels. On other platforms it is skipped and EMerge uses its other solvers. EMerge also runs when
+  an installed SPARTA does not load: it warns and continues without it. To run without SPARTA, uninstall it
+  (`pip uninstall sparta-solver`) or set the environment variable `EMERGE_DISABLE_SPARTA=1`.
+- **`SolverSparta.config(**settings)`** sets SPARTA's own settings by name, e.g.
+  `model.set_solver(em.solvers.Sparta).config(supernodal=True)`. Its docstring describes every setting of
+  SPARTA 0.3.5. Settings that EMerge manages itself (`force_cpu`, `hybrid`, `mtype`, `threads`) are refused with
+  what to use instead, and a setting the installed SPARTA does not know raises an error that names its version.
+
+### Changed behaviour
+
+- **SPARTA is the first choice for sweeps.** Before, PARDISO was used where it is available (x86) and SPARTA
+  otherwise; now SPARTA comes first, then PARDISO, then Apple Accelerate (AASDS).
+- **Less memory, faster assembly.** On a 177k tetrahedra model (1.2M degrees of freedom), the memory still in
+  use after a sweep went from 7.7 to 3.4 GB and the peak from 21.5 to 17.6 GB (6 frequencies,
+  `frequency_groups=1`); the volume assembly is about 50 % faster. Most of it came from the COO to CSC mapping of
+  the system matrix, which now uses 32-bit indices, frees its buffers after use and is dropped once the volume
+  matrices are cached. The peak is now set by the factorization of the solver.
+- **`Mesh3D` stores less.** The dictionaries `inv_edges`, `inv_tris`, `inv_tets` and the GMSH tag mappings
+  (`n_i2t`, `n_t2i`, `tet_i2t`, `tet_t2i`, `tri_i2t`, `tri_t2i`, `edge_i2t`, `edge_t2i`) are removed, as are the
+  unused `edge_to_tri` and `node_to_edge`. `ftag_to_node` is now derived from `ftag_to_tri`. `get_edge`,
+  `get_tri` and `get_tet` still work. Result files of earlier versions still load.
+- **One procedure for the port modes of `ModalPort` and `WavePort`.** Both fix their modes at one frequency (a
+  `ModalPort` at its first modal analysis, a `WavePort` at the highest frequency) and then scale them to the
+  other frequencies (a homogeneous port face) or follow them by solving, matched by their field and with a
+  continuous phase. Before, a `ModalPort` on an inhomogeneous face re-sorted its modes by β at every frequency.
+  The S-parameters of the tested ports did not change. Related changes:
+  - A `ModalPort` keeps `number_of_modes` modes after a sweep (before, every mode its analyses had solved).
+  - Below cutoff a `ModalPort` no longer solves at the frequencies where its mode is predicted to be evanescent
+    (it kept the mode of the nearest frequency there anyway).
+  - `modal_analysis()` returns the number of modes it found, and warns instead of raising an error when no mode
+    propagates; the sweep still stops with an error if a `ModalPort` has fewer modes than `number_of_modes`.
+
+### Bug fixes
+
+- **Port boundary terms for TM modes and ports in magnetic material** (#106). A `ModalPort` used the Robin
+  coefficient γ = jβ for every mode, which is exact for TE and TEM modes only; a TM mode needs γ = jk²/β. Both
+  `ModalPort` and `WavePort` also left out the 1/μr of the port boundary term. An empty guide with PMC side walls
+  (a TM mode) reflected |S11| = 0.18 and a guide filled with μr = 4 reflected |S11| = 0.86; both are now below
+  0.001. The coefficient is now computed from the mode, so it is jβ for TE/TEM modes and jk²/β for TM modes.
+- **`align_modes()` did not set the polarization of degenerate modes**, such as TE10/TE01 of a square guide or
+  the TE11 pair of a round guide. The eigen solver returns any combination of such a pair, and the alignment only
+  picked from it: in a square guide each port mode was at about 45° to the axes, so a y-polarized wave was split
+  over both modes of the other port. A degenerate TE or TM pair is now rotated onto the alignment vectors.
+- **`WavePort` with `align_modes()` failed** with "'numpy.ndarray' object has no attribute 'x'".
+- **The sign of the modes from the TE/TM split** of a degenerate group (e.g. TE11/TM11 of a rectangular guide)
+  was arbitrary; they now get the canonical sign like the other modes.
+- **`solve_cnosdd`** used outdated signatures of the Robin and second order ABC assembly.
+
+## 3.0.7 — changes since 3.0.6
+
+### Bug fixes
+
+- **Slow port mode analysis in 3.0.6** (#105). Since the port mode analysis uses the basis functions of the
+  simulation (#98), the sparse LU factorization of its shift-invert step could lose its fill-reducing ordering
+  through partial pivoting. On a microstrip port the factors grew from 1.2 M to 132 M entries (199 s instead of
+  0.17 s). The matrix is symmetric, so SuperLU now runs in symmetric mode with diagonal pivoting; the accuracy
+  is unchanged.
+- **`WavePort.get_beta` between solved frequencies** (#102). At a frequency where the port modes were not
+  solved, β of the nearest solved frequency was returned unchanged, so `is_propagating()` missed a cutoff in
+  between (WR-90 TE20 solved at 20 and 30 GHz read as propagating at 12 GHz). β is now extrapolated like
+  `ModalPort.get_beta`. The S-parameters of a sweep did not change: every sweep frequency has its own modes.
+
 ## 3.0.6 — changes since 3.0.5
 
 ### Changed behaviour
@@ -547,7 +664,7 @@
 
 ### Migrating a 2.8.9 script
 
-1. Update the version check: `model.check_version("3.0.6")`.
+1. Update the version check: `model.check_version("3.0.10")`.
 2. Replace `em.geo.PCBNew` with `em.geo.PCB`, and `pcb.z(i)` arguments with layer indices.
 3. Give `pcb.modal_port()`/`pcb.lumped_port()` a port number, delete the matching
    `model.mw.bc.ModalPort(...)`/`LumpedPort(...)` calls, and use `model.mw.bc.get_port(n)`.

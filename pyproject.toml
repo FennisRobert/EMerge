@@ -1,6 +1,6 @@
 [project]
 name = "emerge"
-version = "3.0.6"
+version = "3.0.10"
 description = "An open source EM FEM simulator in Python"
 readme = "README.md"
 requires-python = ">=3.10, <3.14"
@@ -17,22 +17,33 @@ dependencies = [
     "msgpack>=1.1.2",
     "msgpack-numpy>=0.4.8",
     "psutil>=7.2.2",
-    "emerge-aasds>=0.4.0; sys_platform == 'darwin'"
+    "emerge-aasds>=0.4.0; sys_platform == 'darwin'",
+    # hertzon: no sparta-solver here. Hertzon installs SPARTA only when the user chooses it (installer component,
+    # Tools > Options); EMerge runs without it. main: "sparta-solver>=0.3.7, <0.4" where SPARTA has wheels.
 ]
 
 [project.optional-dependencies]
 umfpack = [
   "scikit-umfpack; sys_platform != 'win32'",
 ]
+# [Written by Claude] CUDA wheels exist for Linux and Windows only
 cudss = [
-  "nvidia-cudss-cu12==0.5.0.16",
-  "nvmath-python[cu12]==0.5.0",
-  "cupy-cuda12x"
+  "nvidia-cudss-cu12==0.5.0.16; sys_platform == 'linux' or sys_platform == 'win32'",
+  "nvmath-python[cu12]==0.5.0; sys_platform == 'linux' or sys_platform == 'win32'",
+  "cupy-cuda12x; sys_platform == 'linux' or sys_platform == 'win32'",
+  # nvidia-cublas-cu12 12.9.3.13 has no Windows wheel: a uv lock (one version for all platforms) failed to install on Windows
+  "nvidia-cublas-cu12!=12.9.3.13; sys_platform == 'win32'",
 ]
 cudss12 = [
-  "nvidia-cudss-cu12==0.5.0.16",
-  "nvmath-python[cu12]==0.5.0",
-  "cupy-cuda12x"
+  "nvidia-cudss-cu12==0.5.0.16; sys_platform == 'linux' or sys_platform == 'win32'",
+  "nvmath-python[cu12]==0.5.0; sys_platform == 'linux' or sys_platform == 'win32'",
+  "cupy-cuda12x; sys_platform == 'linux' or sys_platform == 'win32'",
+  # nvidia-cublas-cu12 12.9.3.13 has no Windows wheel: a uv lock (one version for all platforms) failed to install on Windows
+  "nvidia-cublas-cu12!=12.9.3.13; sys_platform == 'win32'",
+]
+# [Written by Claude] The CORVID iterative solver (less memory than a direct solve)
+corvid = [
+  "corvid-solver>=0.5.3",
 ]
 dxf = [
   "ezdxf"

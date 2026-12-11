@@ -1310,7 +1310,10 @@ class Microwave3D(GenericPhysics3D):
         preds = port._predict_beta2(k0)
         modal = not isinstance(port, WavePort)
         if not (modal and np.any(np.real(preds) <= 0)):
-            self.modal_analysis(port, 2 * N + 4, direct=False, freq=freq, neff2_shifts=list(np.real(preds) / k0**2))
+            # [Written by Claude] N modes asked: the Arnoldi solve around the predictions returns every valid mode of its
+            # N + 6 vectors, which are the candidates of the matching. Asking 2N + 4 made it solve 2N + 10 vectors and,
+            # where fewer valid modes exist near the predictions (a single mode microstrip port), a second, wider solve.
+            self.modal_analysis(port, N, direct=False, freq=freq, neff2_shifts=list(np.real(preds) / k0**2))
             if len(port.available_modes.get(k0, [])) >= N:
                 port._continue_tracks(k0, preds)
                 return
@@ -2181,12 +2184,16 @@ class Microwave3D(GenericPhysics3D):
             else:
                 power = compute_avg_power_flux(nlf, portfE, portfH, inward_normal)
                 logger.debug(f".. Port power flux = {power:.3e} [W], inward normal = {inward_normal}")
-                if power <= 0.0:
+                # [Written by Claude] An evanescent candidate (the mode tracking of a sweep solves around predicted
+                # β² and keeps evanescent modes) carries no power: no error, and no characteristic impedance.
+                if power <= 0.0 and not evanescent:
                     logger.error(
                         f"{port}: mode {i + 1} ({mode_type}, beta = {beta:.3f} rad/m) carries {power:.3e} W "
                         f"along the inward normal {inward_normal}. Its fields or the port orientation are inconsistent."
                     )
                 mode.normalize_power(np.abs(power))
+                if evanescent:
+                    continue
             # After normalization the mode carries 1 W.
             power = 1.0
 

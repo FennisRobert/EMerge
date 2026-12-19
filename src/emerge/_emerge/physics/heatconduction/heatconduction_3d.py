@@ -115,6 +115,16 @@ class HeatConduction3D(GenericPhysics3D):
         self._container: dict[str, Any] = dict()
         self._completed: bool = False
 
+    # [Written by Claude]
+    def reset(self) -> None:
+        """Forget the mesh-dependent state (basis, material assignment) after the mesh changed.
+
+        The boundary conditions are kept. Called by the Simulation whenever it installs a new mesh, like
+        Microwave3D.reset(_reset_bc=False).
+        """
+        self.basis = None
+        self.mat_assy = None
+
     @property
     def _params(self) -> dict[str, float]:
         return self._state.params

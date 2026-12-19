@@ -226,3 +226,32 @@ if __name__ == "__main__":
     test_convection_gradient()
     test_linear_gradient()
     test_radiation_gradient()
+
+
+# [Written by Claude]
+def test_steady_state_after_refined_mesh():
+    """A solve after a local refinement (refine_mesh_step + _install_refined_mesh, as in adaptive refinement) must
+    not reuse the basis and material assignment of the previous mesh, whose sizes no longer match."""
+    from emerge._emerge.aura.emerge_tools import refine_mesh_step
+    sim = em.Simulation("test_conduction_refined")
+    sim.set_physics(False, True)
+
+    mat = em.Material(cond_thermal=KAPPA)
+    box = em.geo.Box(W, W, H, (-W / 2, -W / 2, 0)).set_material(mat)
+
+    sim.commit_geometry()
+    sim.generate_mesh()
+    sim.hc.bc.FixedTemperatureBoundary(box.bottom, T0)
+    sim.hc.bc.HeatFluxBoundary(box.top, Q)
+    sim.hc.run_steady_state()
+    n_first = sim.mesh.n_tets
+
+    new, _ = refine_mesh_step(sim.mesh, np.ones(sim.mesh.n_tets), growth=0.3)
+    sim._install_refined_mesh(new)
+    assert sim.mesh.n_tets > n_first
+
+    data = sim.hc.run_steady_state()
+    assert sim.hc.basis.mesh is sim.mesh                     # solved on the refined mesh, not the first one
+    zs, T_fem = interpolate_z(data.field[-1], H)
+    np.testing.assert_allclose(T_fem, analytical_conduction(zs, Q, KAPPA, T0), rtol=1e-2,
+                               err_msg="Conduction profile on the refined mesh does not match the analytical solution")

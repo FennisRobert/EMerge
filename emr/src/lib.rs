@@ -12,6 +12,7 @@ pub mod aura;
 pub mod compiled;
 pub mod constants;
 pub mod heat;
+pub mod magnetostatic; // [Written by Claude]
 pub mod mesh3d;
 pub mod microwave;
 pub mod mth;
@@ -79,6 +80,7 @@ fn emr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodule(m, "heat_heatflux", heat::heatflux::register)?;
     add_submodule(m, "heat_thermalcontact", heat::thermalcontact::register)?;
     add_submodule(m, "heat_thinconductor", heat::thinconductor::register)?;
+    add_submodule(m, "magnetostatic_source", magnetostatic::source::register)?; // [Written by Claude]
     add_submodule(m, "mesh3d", mesh3d::register)?;
     add_submodule(m, "aura", aura::py::register)?;
     add_submodule(m, "pool", pool::register)?; // [Written by Claude]

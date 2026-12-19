@@ -24,6 +24,7 @@ from .geometry import GeoObject
 from .geo.modeler import Modeler
 from .physics.microwave.microwave_3d import Microwave3D
 from .physics.heatconduction.heatconduction_3d import HeatConduction3D
+from .physics.magnetostatic.magnetostatic_3d import Magnetostatic3D  # [Written by Claude]
 from .mesh3d import Mesh3D
 from .mesher import Mesher, MeshError
 from .dataset import SimulationDataset
@@ -172,10 +173,14 @@ class Simulation:
         )
         # Both physics share one solve routine, so set_solver() applies to both
         self.hc.solveroutine = self.mw.solveroutine
+        # [Written by Claude] Magnetostatics (vector potential), shares the solve routine as well
+        self.ms: Magnetostatic3D = Magnetostatic3D(self.state, self.mesher, self.settings)
+        self.ms.solveroutine = self.mw.solveroutine
         self._geo_scale_factor: float = 1.0
 
         self._mw_active: bool = True
         self._hc_active: bool = False
+        self._ms_active: bool = False  # [Written by Claude]
 
         self._initialize_simulation()
 
@@ -197,6 +202,7 @@ class Simulation:
         if reset_gmsh:
             gmsh.model.mesh.clear()
         self.mw.reset(_reset_bc=False)
+        self.ms.reset()  # [Written by Claude]
         self.state.reset_mesh()
 
     def _reset_geometry(self) -> None:
@@ -204,6 +210,7 @@ class Simulation:
         gmsh.model.mesh.clear()
         self.state.reset_geostate()
         self.mw.reset(_reset_bc=False)
+        self.ms.reset()  # [Written by Claude]
         self.state.reset_mesh()
 
     def _reset_physics(self) -> None:
@@ -716,15 +723,18 @@ class Simulation:
 
         raise VersionError(msg)
 
-    def set_physics(self, microwave: bool, heatconduction: bool):
+    def set_physics(self, microwave: bool, heatconduction: bool, magnetostatic: bool = False):
         """Define which physics modules are active
 
         Args:
             microwave (bool): If the microwave physics should be active
             heatconduction (bool): If the heatconduction physics should be active
+            magnetostatic (bool, optional): If the magnetostatic physics (Simulation.ms) should be active.
+                Defaults to False.
         """
         self._mw_active = microwave
         self._hc_active = heatconduction
+        self._ms_active = magnetostatic  # [Written by Claude]
 
     def activate(self, _indx: int | None = None, **variables) -> Simulation:
         """Searches for the permutaions of parameter sweep variables and sets the current geometry to the provided set.
@@ -1201,7 +1211,7 @@ class Simulation:
 
                 raise SimulationError("Simulation requires too many elements.")
 
-        if self._hc_active:
+        if self._hc_active or self._ms_active:  # [Written by Claude] or magnetostatic
             from .geo.operations import bounding_box
 
             xmin, xmax, ymin, ymax, zmin, zmax = bounding_box()
@@ -1633,6 +1643,7 @@ class Simulation:
                 break
 
         self.mw.reset(_reset_bc=False)
+        self.ms.reset()  # [Written by Claude]
         if passed < min_refined_passes:
             logger.warning("Adaptive mesh refinement did not converge!")
         if show_mesh:
@@ -1647,6 +1658,7 @@ class Simulation:
         """Replace the simulation mesh by a locally refined one and reset mesh-dependent state."""
         self.state.set_mesh(mesh)
         self.mw.reset(_reset_bc=False)
+        self.ms.reset()  # [Written by Claude]
         if self.settings.safe_mode:
             self.mesh.diagnose()
         self.state.store_geometry_data()

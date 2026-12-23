@@ -104,3 +104,41 @@ def test_wave_port_keeps_touching_curved_faces_straight():
     m = _post_in_box("port")
     assert curved_data_bcs(m.mesh, m.mw.bc.boundary_conditions) is None
     em.cleanup()
+
+
+# [Written by Claude]
+def _disc_in_waveguide(metal: str):
+    """WR-90 at 10 GHz with a round metal disc across the guide, solved on a coarse mesh: S11 and S21 of TE10."""
+    from emerge._emerge.physics.microwave.assembly.curvilinear import curved_data_bcs
+
+    em.cleanup()
+    m = em.Simulation("CurvedSheet", loglevel="ERROR")
+    m.settings.mw_curved_elements = True
+    a, b, L = 0.02286, 0.01016, 0.04
+    box = em.geo.Box(a, L, b)
+    disc = em.geo.Disc((a / 2, L / 2, b / 2), 0.004, axis=em.YAX)
+    m.commit_geometry()
+    m.mw.set_frequency(10e9)
+    m.mw.set_resolution(0.33)
+    m.generate_mesh()
+    m.mw.bc.RectangularWaveguide(box.front, 1)
+    m.mw.bc.RectangularWaveguide(box.back, 2)
+    if metal == "pec":
+        m.mw.bc.PEC(disc)
+    else:
+        m.mw.bc.ThinConductor(disc, em.lib.COPPER, thickness=35e-6)
+    cd = curved_data_bcs(m.mesh, m.mw.bc.boundary_conditions)
+    S = m.mw.run_sweep().scalar.grid.S
+    n = 0 if cd is None else len(cd[0])
+    return n, np.array([S(1, 1)[0], S(2, 1)[0]])
+
+
+# [Written by Claude]
+@pytest.mark.filterwarnings("ignore")
+def test_rim_of_a_round_thin_conductor_is_curved():
+    # copper scatters like PEC on the same mesh; with a polygon as its rim the disc was too small
+    n_pec, S_pec = _disc_in_waveguide("pec")
+    n_cu, S_cu = _disc_in_waveguide("copper")
+    assert n_cu == n_pec > 10
+    assert np.abs(S_cu - S_pec).max() < 5e-3
+    em.cleanup()

@@ -12,7 +12,7 @@ x(y) = y + sum_e d_e phi_e(y), phi_e = 4 l_i l_j, on the straight tetrahedron y.
 those tetrahedra are then recomputed with point-wise effective materials (emr/src/microwave/curlcurl_iso.rs);
 all other tetrahedra keep the matrices of `curlcurl._matrix_builder`.
 
-Faces with surface integrals (ports, absorbing boundaries, lumped elements, impedance sheets, periodic faces)
+Faces with surface integrals (ports, absorbing boundaries, lumped elements, impedance functions, periodic faces)
 stay straight, so nothing changes in the boundary terms. Every curved face connected to a wave port stays
 straight as well, so the port modes are solved on the same facets as the line behind the port.
 """
@@ -37,13 +37,15 @@ def _curved_type(dim: int, tag: int) -> bool:
 
 
 def curvable(bc) -> bool:
-    """Boundaries whose faces may be curved: PEC and PMC (no surface integral) and metal walls given as a
-    SurfaceImpedance of a material (the impedance term is small next to the field)."""
-    from ..bcs.boundary_conditions import PEC, PMC, SurfaceImpedance
+    """Boundaries whose faces may be curved: PEC and PMC (no surface integral), and metal given by its material as
+    a SurfaceImpedance or a ThinConductor (the impedance term is small next to the field). For a flat metal sheet
+    this is its rim: with straight edges a round pad or ring is a polygon of the mesh edges, and neither the
+    S-parameters of a pass nor the error estimator show it."""
+    from ..bcs.boundary_conditions import PEC, PMC, SurfaceImpedance, ThinConductor
 
     if isinstance(bc, (PEC, PMC)):
         return True
-    return type(bc) is SurfaceImpedance and getattr(bc, "_Zf", None) is None
+    return type(bc) in (SurfaceImpedance, ThinConductor) and getattr(bc, "_Zf", None) is None
 
 
 def exclude_tags(bcs) -> frozenset:

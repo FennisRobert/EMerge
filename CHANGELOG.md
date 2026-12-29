@@ -12,9 +12,25 @@
   tetrahedra is about 5 times smaller. On a patch antenna, whose error sits in the charge at the metal edges, the
   convergence is smoother but the error at equal mesh size was 2 to 4 times larger.
 
+- **Thick PCB copper grows away from the board** (#111). With `thick_traces=True` the copper of every layer was
+  extruded upwards, so a ground plane on the bottom layer filled part of the substrate. The bottom layer is now
+  extruded down, the top layer up as before, and inner layers are centered on their layer height. On a 0.46 mm
+  microstrip on 0.2 mm substrate with 35 µm copper, Z0 goes from 41.8 to 47.2 Ω. Models without copper on the
+  bottom or an inner layer do not change. `FileBasedPCB` follows the same rule.
+- **Lumped ports of a PCB with thick copper** end at the facing sides of the copper instead of at the layer height.
+
+### New features
+
+- **`PCB(trace_direction=...)`** sets the side on which thick copper is extruded: 1 is up, 0 centered and -1 down.
+  Give one value per layer, starting at layer 0 (bottom), e.g. `trace_direction=(-1, 1, -1, 1)`, or one value for
+  all layers. `trace_direction=1` gives the old behaviour.
 
 ### Bug fixes
 
+- **PCB lumped elements on a layer below the top layer** were drawn at the top of the board, not connected to their
+  trace. They are now at the height of the trace layer.
+- **Shunt elements of `lumped_element_from_sp`** take thick copper into account: they start at the face of the trace
+  copper, and their impedance is scaled to the real gap to the ground copper.
 - **The AMR error estimate used only the charge residual.** The field and its curl were evaluated with basis
   functions that were not divided by the tet volume, so the current terms were negligible. The jumps over faces
   also added the two sides instead of subtracting them for many faces, because the normals were oriented with

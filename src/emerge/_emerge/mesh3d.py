@@ -26,6 +26,7 @@ from loguru import logger
 from .bc import Periodic
 from emsutil import Saveable
 from emr import mesh3d as _emr_mesh
+from .curvature import CurvedGeometry, quadratic_triangles
 
 _MISSING_ID: int = -1234
 
@@ -161,6 +162,11 @@ class Mesh3D(Mesh, Saveable):
         self.edges: np.ndarray = np.array([])
         self.edge_centers: np.ndarray = np.array([])
         self.edge_lengths: np.ndarray = np.array([])
+
+        # The mesh edges on curved geometry (sorted indices) and the displacement (3, n) of their midpoints from the
+        # chord to the CAD geometry. All other quantities are those of the straight sided mesh. See curvature.py
+        self.curved_edges: np.ndarray = np.zeros(0, dtype=np.int64)
+        self.curved_displacements: np.ndarray = np.zeros((3, 0))
 
         # Mappings
 
@@ -580,11 +586,19 @@ class Mesh3D(Mesh, Saveable):
                 f"with magnitude {perturbation}."
             )
 
-    def _pre_update(self, periodic_bcs: list[Periodic] | None = None, scale: float = 1.0):
+    def _pre_update(
+        self,
+        periodic_bcs: list[Periodic] | None = None,
+        scale: float = 1.0,
+        midpoints: tuple[np.ndarray, np.ndarray] | None = None,
+    ):
         """Builds the mesh data properties
 
         Args:
             periodic_bcs (list[Periodic] | None, optional): A list of periodic boundary conditions. Defaults to None.
+            scale (float, optional): The size of the mesh divided by the size of the CAD model. Defaults to 1.0.
+            midpoints (tuple[np.ndarray, np.ndarray] | None, optional): The curved edges in CAD size, as given by
+                curvature.gmsh_midpoints. Defaults to None (straight elements).
 
         Returns:
             None: None
@@ -865,6 +879,19 @@ class Mesh3D(Mesh, Saveable):
             )
         )
         edge_t2i = {key: value for key, value in edge_t2i.items() if value != _MISSING_ID}
+
+        # -----------------------------------------------------------------------------
+        # Curved edges
+        # -----------------------------------------------------------------------------
+
+        if midpoints is not None and midpoints[0].shape[1] > 0:
+            node_ids = n_t2i_lookup(midpoints[0].ravel()).reshape(2, -1)
+            curved_ids = _emr_mesh.find_columns(self.edges, node_ids)
+            known = np.flatnonzero(curved_ids != _MISSING_ID)
+            known = known[np.argsort(curved_ids[known])]
+            self.curved_edges = curved_ids[known]
+            self.curved_displacements = midpoints[1][:, known] * scale
+            logger.debug(f"The mesh has {self.curved_edges.shape[0]} curved edges.")
 
         # -----------------------------------------------------------------------------
         # OpenCASCADE Domain to Mesh mappings
@@ -1343,11 +1370,52 @@ class SurfaceMesh(Mesh, Saveable):
         self.centroids: np.ndarray = np.array([])
         self.tri_to_edge: np.ndarray = np.array([])
         self.edge_to_tri: dict | defaultdict = dict()
+        # Area vectors (3, 3, n_tris) of curved triangles at the midpoints of their edges, see curve()
+        self.edge_normals: np.ndarray | None = None
+        self.displacements: np.ndarray | None = None
         # Generate derived
         self.update()
 
     def copy(self) -> SurfaceMesh:
-        return SurfaceMesh(self.original, self._tri_ids.copy(), self.normals.copy())
+        new = SurfaceMesh(self.original, self._tri_ids.copy(), self.normals.copy())
+        if self.edge_normals is not None:
+            new.edge_centers = self.edge_centers.copy()
+            new.edge_normals = self.edge_normals.copy()
+            new.displacements = self.displacements
+        return new
+
+    # [Written by Claude]
+    def geometry(self) -> tuple[np.ndarray, np.ndarray]:
+        """The nodes and triangles for integrals over the surface, with 6 node triangles if it is curved."""
+        return quadratic_triangles(self.nodes, self.tris, self.displacements)
+
+    # [Written by Claude]
+    def curve(self, geometry: CurvedGeometry) -> None:
+        """Moves the edge centers, the integration points of the surface, to the curved geometry and computes the
+        area vectors there. The nodes, triangles and facet normals remain those of the straight mesh.
+
+        Args:
+            geometry (CurvedGeometry): The curved elements
+        """
+        d = geometry.tri_displacements(self._tri_ids)
+        if d is None:
+            return
+        self.displacements = d
+        original_edges = np.zeros(self.n_edges, dtype=np.int64)
+        original_edges[self.tri_to_edge] = self.original.tri_to_edge[:, self._tri_ids]
+        self.edge_centers = self.edge_centers + geometry.displaced_centers(original_edges)
+
+        p = self.original.nodes[:, self.original.tris[:, self._tri_ids]]  # (3, 3, n)
+        i, j = np.array([0, 1, 0]), np.array([1, 2, 2])  # the vertices of the local edges
+        gradient = np.array([[-1.0, -1.0], [1.0, 0.0], [0.0, 1.0]])
+        self.edge_normals = np.zeros((3, 3, self.n_tris))
+        for k in range(3):
+            lam = np.zeros(3)
+            lam[[i[k], j[k]]] = 0.5
+            grad_phi = 4 * (lam[i][:, None] * gradient[j] + lam[j][:, None] * gradient[i])
+            tangents = np.einsum("vs,xvn->sxn", gradient, p) + np.einsum("es,nex->sxn", grad_phi, d)
+            self.edge_normals[:, k, :] = np.cross(tangents[0], tangents[1], axis=0) / 6
+        self.edge_normals *= np.sign(np.sum(self.edge_normals * self.normals[:, None, :], axis=0))[None]
 
     def flip(self, ax: str) -> SurfaceMesh:
         if ax.lower() == "x":
@@ -1364,6 +1432,8 @@ class SurfaceMesh(Mesh, Saveable):
         self.normals[0, :] = -self.normals[0, :]
         self.edge_centers[0, :] = -self.edge_centers[0, :]
         self.centroids[0, :] = -self.centroids[0, :]
+        if self.edge_normals is not None:
+            self.edge_normals[0] = -self.edge_normals[0]
         return self
 
     def flipY(self) -> SurfaceMesh:
@@ -1371,6 +1441,8 @@ class SurfaceMesh(Mesh, Saveable):
         self.normals[1, :] = -self.normals[1, :]
         self.edge_centers[1, :] = -self.edge_centers[1, :]
         self.centroids[1, :] = -self.centroids[1, :]
+        if self.edge_normals is not None:
+            self.edge_normals[1] = -self.edge_normals[1]
         return self
 
     def flipZ(self) -> SurfaceMesh:
@@ -1378,6 +1450,8 @@ class SurfaceMesh(Mesh, Saveable):
         self.normals[2, :] = -self.normals[2, :]
         self.edge_centers[2, :] = -self.edge_centers[2, :]
         self.centroids[2, :] = -self.centroids[2, :]
+        if self.edge_normals is not None:
+            self.edge_normals[2] = -self.edge_normals[2]
         return self
 
     def from_source_tri(self, triid: int) -> int | None:

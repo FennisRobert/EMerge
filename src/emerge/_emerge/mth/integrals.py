@@ -20,6 +20,7 @@ import numpy as np
 from typing import Callable
 from emr.mth import _fast_integral_c, _fast_integral_f, generate_int_points_tri
 from .optimized import gaus_quad_tri
+from ..curvature import tri6_quadrature
 
 
 ############################################################
@@ -40,7 +41,7 @@ def surface_integral(
 
     Args:
         nodes (np.ndarray): The integration nodes
-        triangles (np.ndarray): The integration triangles
+        triangles (np.ndarray): The integration triangles, (3, n) or (6, n) for curved ones (see curvature.py)
         function (Callable): The scalar field f(x,y,z)
         constants (np.ndarray, optional): The constant C. Defaults to None.
         ndpts (int, optional): Order of gauss quadrature points. Defaults to 4.
@@ -50,6 +51,12 @@ def surface_integral(
     """
     if constants is None:
         constants = np.ones(triangles.shape[1])
+
+    if triangles.shape[0] == 6:
+        # [Written by Claude] The integrand on a curved triangle has a higher degree
+        points, weights, _ = tri6_quadrature(nodes, triangles, gaus_quad_tri(min(gq_order + 3, 10)))
+        values = function(*points.reshape(3, -1)).reshape(weights.shape)
+        return np.sum(values * weights * constants)
 
     DPTs = gaus_quad_tri(gq_order)
     xall_flat, yall_flat, zall_flat, shape = generate_int_points_tri(

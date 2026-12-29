@@ -1,4 +1,5 @@
 //! Robin (third kind) boundary condition surface matrices and forcing vectors on Nedelec-2 triangles.
+use super::curlcurl::displacement_gradient;
 use crate::compiled::ccbf::{_eval_f_2d, parse_dofcode};
 use crate::mth::complex::optim_matmul_c;
 use crate::mth::float::{construct_local_vertices, optim_matmul_vec, sign, tri_coefficients};
@@ -12,6 +13,8 @@ use rayon::prelude::*;
 const IVEC: [usize; 3] = [0, 1, 0];
 const JVEC: [usize; 3] = [1, 2, 2];
 const N_THREADS: usize = 20;
+/// Strang rule of curved triangles (flat ones use rule 6).
+const CURVED_RULE: usize = 10;
 
 /// Local (i, j, k) of a triangle Nedelec DoF of the given type and index.
 pub fn tri_dof_ijk(i_type: i64, i_index: i64) -> (usize, usize, usize) {
@@ -76,9 +79,14 @@ pub fn generate_points_3d(
     })
 }
 
-/// Local triangle frame data: basis, barycentric coefficients, area and local quadrature coordinates.
-pub fn local_tri_frame(glob_vertices: &ArrayView2<f64>) -> ([[f64; 3]; 3], Array2<f64>, f64, Array2<f64>) {
-    let dpts = strang(6);
+/// The quadrature rule of an excitation sampled at n points: curved triangles use the finer one.
+fn force_rule(n: usize) -> ArrayView2<'static, f64> {
+    let fine = strang(CURVED_RULE);
+    if n == fine.ncols() { fine } else { strang(6) }
+}
+
+/// Local triangle frame data: basis, barycentric coefficients, area and local coordinates of the quadrature points dpts.
+pub fn local_tri_frame(glob_vertices: &ArrayView2<f64>, dpts: &ArrayView2<f64>) -> ([[f64; 3]; 3], Array2<f64>, f64, Array2<f64>) {
     let (basis, local_vertices) = construct_local_vertices(glob_vertices);
     let txs = [local_vertices[[0, 0]], local_vertices[[0, 1]], local_vertices[[0, 2]]];
     let tys = [local_vertices[[1, 0]], local_vertices[[1, 1]], local_vertices[[1, 2]]];
@@ -94,7 +102,7 @@ pub fn local_tri_frame(glob_vertices: &ArrayView2<f64>) -> ([[f64; 3]; 3], Array
 
 /// Projects the local in-plane excitation (Ux, Uy) on every DoF: b_i = -A Σ w (N_i · U).
 fn tri_force_from_u(coeff: &Array2<f64>, coords: &Array2<f64>, a: f64, ux: &[c64], uy: &[c64], dofcodes: &[i64]) -> Array1<c64> {
-    let dpts = strang(6);
+    let dpts = force_rule(ux.len());
     let (typearry, indexarry) = parse_dofcode(dofcodes);
     let ndof = dofcodes.len();
     let mut bvec = Array1::<c64>::zeros(ndof);
@@ -113,7 +121,7 @@ fn tri_force_from_u(coeff: &Array2<f64>, coords: &Array2<f64>, a: f64, ux: &[c64
 
 /// Nedelec-2 triangle forcing vector of an incident field glob_Uinc (3, nDPT) for a Robin BC.
 pub fn ned2_tri_force(glob_vertices: &ArrayView2<f64>, glob_uinc: &ArrayView2<c64>, dofcodes: &[i64]) -> Array1<c64> {
-    let (basis, coeff, a, coords) = local_tri_frame(glob_vertices);
+    let (basis, coeff, a, coords) = local_tri_frame(glob_vertices, &force_rule(glob_uinc.ncols()));
     let lcs_uinc = optim_matmul_c(&basis, glob_uinc);
     let ux: Vec<c64> = lcs_uinc.row(0).to_vec();
     let uy: Vec<c64> = lcs_uinc.row(1).to_vec();
@@ -128,7 +136,7 @@ pub fn ned2_tri_force_scat(
     nhat: &[f64; 3],
     dofcodes: &[i64],
 ) -> Array1<c64> {
-    let (basis, coeff, a, coords) = local_tri_frame(glob_vertices);
+    let (basis, coeff, a, coords) = local_tri_frame(glob_vertices, &force_rule(glob_uinc.ncols()));
     let lcs_uinc = optim_matmul_c(&basis, glob_uinc);
     let lcs_uinc_curl = optim_matmul_c(&basis, glob_uinc_curl);
     let sgn = sign(optim_matmul_vec(&basis, nhat)[2]);
@@ -222,7 +230,7 @@ pub fn ned2_tri_stiff(glob_vertices: &ArrayView2<f64>, gamma: c64, dofcodes: &[i
     let dpts = strang(6);
     let (typearry, indexarry) = parse_dofcode(dofcodes);
     let ndof = dofcodes.len();
-    let (_basis, coeff, a, coords) = local_tri_frame(glob_vertices);
+    let (_basis, coeff, a, coords) = local_tri_frame(glob_vertices, &strang(6));
     let a = a.abs();
     let n = coords.shape()[1];
     let mut bmat = Array2::<c64>::zeros((ndof, ndof));
@@ -244,7 +252,60 @@ pub fn ned2_tri_stiff(glob_vertices: &ArrayView2<f64>, gamma: c64, dofcodes: &[i
     bmat * a
 }
 
+/// [Written by Claude] As ned2_tri_stiff, for a curved triangle given by the displacements of its edge midpoints.
+///
+/// With T = ∂x/∂y (3x2) and G = T^T T the tangential field of the curved triangle is T G^-1 N_i, which gives the
+/// integral over the flat triangle with the tensor sqrt(det G) G^-1.
+pub fn ned2_tri_stiff_curved(glob_vertices: &ArrayView2<f64>, disp: &[[f64; 3]; 3], gamma: c64, dofcodes: &[i64]) -> Array2<c64> {
+    let dpts = strang(CURVED_RULE);
+    let n = dpts.ncols();
+    let (typearry, indexarry) = parse_dofcode(dofcodes);
+    let ndof = dofcodes.len();
+    let (basis, local) = construct_local_vertices(glob_vertices);
+    let (aas, bbs, ccs, area) =
+        tri_coefficients(&[local[[0, 0]], local[[0, 1]], local[[0, 2]]], &[local[[1, 0]], local[[1, 1]], local[[1, 2]]]);
+    let coeff = Array2::from_shape_fn((3, 3), |(r, m)| [aas, bbs, ccs][r][m]);
+    let coords = Array2::from_shape_fn((2, n), |(r, q)| (0..3).map(|k| local[[r, k]] * dpts[[1 + k, q]]).sum());
+    let grads: [[f64; 2]; 3] = std::array::from_fn(|i| [bbs[i], ccs[i]]);
+    let vertices = [0, 1, 2].map(|e| (IVEC[e], JVEC[e]));
+
+    let metric: Vec<[f64; 3]> = (0..n)
+        .map(|q| {
+            let lam: [f64; 3] = std::array::from_fn(|i| dpts[[1 + i, q]]);
+            let mut t = displacement_gradient(disp, &vertices, &grads, &lam);
+            for (r, row) in t.iter_mut().enumerate() {
+                row[0] += basis[0][r];
+                row[1] += basis[1][r];
+            }
+            let g = |a: usize, b: usize| t[0][a] * t[0][b] + t[1][a] * t[1][b] + t[2][a] * t[2][b];
+            let (xx, xy, yy) = (g(0, 0), g(0, 1), g(1, 1));
+            let w = dpts[[0, q]] * area / (xx * yy - xy * xy).sqrt();
+            [yy * w, -xy * w, xx * w]
+        })
+        .collect();
+
+    let mut f = Array2::<c64>::zeros((2, n));
+    let mut values = vec![[0.0f64; 2]; ndof * n];
+    for idof in 0..ndof {
+        let (i, j, k) = tri_dof_ijk(typearry[idof], indexarry[idof]);
+        _eval_f_2d(&coeff.view(), &coords.view(), i, j, k, dofcodes[idof], &mut f.view_mut());
+        (0..n).for_each(|q| values[idof * n + q] = [f[[0, q]].re, f[[1, q]].re]);
+    }
+    // Symmetric to the last bit: the solver checks it, and gamma is large for good conductors
+    Array2::from_shape_fn((ndof, ndof), |(i, j)| {
+        let (i, j) = (i.min(j), i.max(j));
+        let acc: f64 = (0..n)
+            .map(|q| {
+                let (a, b, m) = (&values[i * n + q], &values[j * n + q], &metric[q]);
+                a[0] * (m[0] * b[0] + m[1] * b[1]) + a[1] * (m[1] * b[0] + m[2] * b[1])
+            })
+            .sum();
+        gamma * acc
+    })
+}
+
 /// Adds the Robin matrices of the selected triangles into the compact COO data array Bmat (ndof² per triangle).
+/// displacements holds those of the edge midpoints (n, 3, 3), None if all triangles are flat.
 pub fn compute_bc_entries(
     vertices: &ArrayView2<f64>,
     tris: &ArrayView2<i64>,
@@ -252,6 +313,7 @@ pub fn compute_bc_entries(
     surf_triangle_indices: &ArrayView1<i64>,
     gamma: &ArrayView1<c64>,
     dofcodes: &ArrayView1<i64>,
+    displacements: Option<ArrayView3<f64>>,
 ) {
     crate::pool::install(|| {
         let codes = dofcodes.to_vec();
@@ -262,7 +324,12 @@ pub fn compute_bc_entries(
             .for_each(|(i, chunk)| {
                 let itri = surf_triangle_indices[i] as usize;
                 let verts = tri_global_vertices(vertices, tris, itri);
-                let bsub = ned2_tri_stiff(&verts.view(), gamma[i], &codes);
+                let disp: Option<[[f64; 3]; 3]> =
+                    displacements.as_ref().map(|d| std::array::from_fn(|e| std::array::from_fn(|r| d[[i, e, r]])));
+                let bsub = match disp {
+                    Some(d) if d != [[0.0; 3]; 3] => ned2_tri_stiff_curved(&verts.view(), &d, gamma[i], &codes),
+                    _ => ned2_tri_stiff(&verts.view(), gamma[i], &codes),
+                };
                 for (k, v) in bsub.iter().enumerate() {
                     chunk[k] += *v;
                 }
@@ -368,7 +435,8 @@ fn py_compute_force_entries_scat<'py>(
 }
 
 #[pyfunction]
-#[pyo3(name = "compute_bc_entries")]
+#[pyo3(name = "compute_bc_entries", signature = (vertices, tris, bmat, surf_triangle_indices, gamma, dofcodes, displacements = None))]
+#[allow(clippy::too_many_arguments)]
 fn py_compute_bc_entries<'py>(
     py: Python<'py>,
     vertices: PyReadonlyArray2<f64>,
@@ -377,6 +445,7 @@ fn py_compute_bc_entries<'py>(
     surf_triangle_indices: PyReadonlyArray1<i64>,
     gamma: PyReadonlyArray1<c64>,
     dofcodes: PyReadonlyArray1<i64>,
+    displacements: Option<PyReadonlyArray3<f64>>,
 ) -> PyResult<Bound<'py, PyArray1<c64>>> {
     let (v, t, s, g, dc) = (
         vertices.as_array(),
@@ -390,7 +459,8 @@ fn py_compute_bc_entries<'py>(
         let slice = rw
             .as_slice_mut()
             .map_err(|_| pyo3::exceptions::PyValueError::new_err("Bmat must be contiguous"))?;
-        py.allow_threads(|| compute_bc_entries(&v, &t, slice, &s, &g, &dc));
+        let d = displacements.as_ref().map(|d| d.as_array());
+        py.allow_threads(|| compute_bc_entries(&v, &t, slice, &s, &g, &dc, d));
     }
     Ok(bmat)
 }

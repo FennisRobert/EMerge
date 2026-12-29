@@ -1805,15 +1805,14 @@ class MWField(Saveable):
         self, faces: FaceSelection | GeoSurface, origin: tuple[float, float, float] | None
     ) -> SurfaceMesh:
         """The boundary surface mesh with outward normals used by the Stratton-Chu integrals (cached if enabled)."""
-        if self._cache_mapping:
-            if self._cache_surface is None:
-                self._cache_surface = self.basis.mesh.boundary_surface(
-                    faces.tags, inward_normal=False, origin=origin, consistent=True
-                )
+        if self._cache_mapping and self._cache_surface is not None:
             return self._cache_surface
-        return self.basis.mesh.boundary_surface(
-            faces.tags, inward_normal=False, origin=origin, consistent=True
-        )
+        surface = self.basis.mesh.boundary_surface(faces.tags, inward_normal=False, origin=origin, consistent=True)
+        if getattr(self.basis, "curved", None) is not None:
+            surface.curve(self.basis.curved)
+        if self._cache_mapping:
+            self._cache_surface = surface
+        return surface
 
     # [Written by Claude]
     def nearfield(

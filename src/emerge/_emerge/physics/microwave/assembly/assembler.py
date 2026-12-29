@@ -560,7 +560,7 @@ class Assembler:
                     # [Written by Claude] one dense WPBC term per port mode
                     from .wpbc_multimode import assemble_wpbc_multimode
                     logger.debug("    - Assembling dense Wave Port Boundary Condition of all port modes.")
-                    modes = bc.get_modepf_kappa_all(K0, mesh.nodes, mesh.tris[:, tri_ids])
+                    modes = bc.get_modepf_kappa_all(K0, *field.face_geometry(tri_ids))
                     values, wpbc_bvec = assemble_wpbc_multimode(field, tri_ids, system.wave_port_dofs(bc), modes, K0)
                     system.add_wave_port_term(out, bc, values, scale)
                 elif isinstance(bc, FloquetPort):
@@ -752,6 +752,8 @@ class Assembler:
         logger.trace(f".boundary face has {len(tri_ids)} triangles.")
 
         boundary_surface = mesh.boundary_surface(port.tags)
+        if field.curved is not None:
+            boundary_surface.curve(field.curved)
         nedlegfield = NedelecLegrange2(boundary_surface, port.cs, dofset)
 
         ermesh = er[:, :, tri_ids]

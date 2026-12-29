@@ -74,6 +74,10 @@ class Settings:
 
         self.qtem_limit: float = 0.1
 
+        self.higher_order_elements: bool = True
+        # Use second order (curved) mesh elements along curved surfaces in the EM physics. If False, curved
+        # geometry is approximated by flat facets.
+
     def reset_defaults(self) -> None:
         """Resets every setting to its default value."""
         self.__init__()

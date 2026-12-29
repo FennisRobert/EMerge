@@ -215,7 +215,7 @@ class SystemPattern:
                 that decide which boundary terms they add.
 
         Returns:
-            tuple: (field id, n_field, n_tets, conductor tet hash, per-BC signature)
+            tuple: (field id, n_field, n_tets, conductor tet hash, per-BC signature, curved geometry hash)
         """
         cond_hash = hashlib.sha1(np.ascontiguousarray(conductor_tets, dtype=np.int64).tobytes()).hexdigest()
         bc_sig = tuple(
@@ -223,7 +223,8 @@ class SystemPattern:
              isinstance(bc, ThinConductor), tuple(bc.tags))
             for bc in robin_bcs
         )
-        return (id(field), field.n_field, field.mesh.n_tets, cond_hash, bc_sig)
+        curved_key = None if field.curved is None else field.curved.key
+        return (id(field), field.n_field, field.mesh.n_tets, cond_hash, bc_sig, curved_key)
 
     ############################################################
     #                    SYSTEM DATA ARRAYS                    #

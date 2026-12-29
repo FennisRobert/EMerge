@@ -25,15 +25,25 @@ from emr import curlcurl, generalized_eigen_hb, robinbc, robin_abc_order2, perio
 from ....elements import Nedelec2
 from ....elements.nedleg2 import NedelecLegrange2
 from ....mth.csc_cast import CSCMapping
+from ....curvature import tri6_quadrature
 from ....mth.optimized import gaus_quad_tri
 
 # Quadrature points of the Robin boundary integrals (must match strang(6) in emr/src/microwave/robinbc.rs)
 ROBIN_DPTS = gaus_quad_tri(6)
+CURVED_DPTS = gaus_quad_tri(10)  # the CURVED_RULE of robinbc.rs
 
 
 ############################################################
 #                CURL-CURL VOLUME MATRICES                 #
 ############################################################
+
+
+# [Written by Claude]
+def _curved_tets(field: Nedelec2) -> tuple[np.ndarray, np.ndarray] | tuple[None, None]:
+    """The curved tetrahedra and their edge displacements for the volume assembly, None if there are none."""
+    if field.curved is None or field.curved.tets.size == 0:
+        return None, None
+    return field.curved.tets, field.curved.displacements
 
 
 def tet_mass_stiffness_matrices(
@@ -81,6 +91,7 @@ def tet_mass_stiffness_matrices(
         tet_assy,
         field.dofcodes3d,
         cscmap is None,  # [Written by Claude] rows/cols (int32) only to build a new COO→CSC mapping
+        *_curved_tets(field),
     )
     #logger.debug(f' - Assembly speed: {(field.ntets -len(conductor_tets))/(t1-t0):.1f} tets/s')
 
@@ -134,6 +145,7 @@ def tet_mass_stiffness_matrices_subdom(
         tet_assy,
         field.dofcodes3d,
         cscmap is None,  # [Written by Claude] rows/cols (int32) only to build a new COO→CSC mapping
+        *_curved_tets(field),
     )
     #logger.debug(f' - Assembly speed: {(field.ntets -len(conductor_tets))/(t1-t0):.1f} tets/s')
 
@@ -163,7 +175,7 @@ def generelized_eigenvalue_matrix(
     nodes = field.local_nodes
     tri_to_edge = field.mesh.tri_to_edge
     dataE, dataB, rows, cols = generalized_eigen_hb._matrix_builder(
-        nodes, tris, edges, tri_to_edge, tri_to_field, ur, er, k0, dofcodes,
+        nodes, tris, edges, tri_to_edge, tri_to_field, ur, er, k0, dofcodes, field.local_displacements(),
     )
 
     nfield = field.n_field
@@ -178,6 +190,32 @@ def generelized_eigenvalue_matrix(
 ############################################################
 
 
+# [Written by Claude]
+def _curved_forcing(nodes: np.ndarray, tris: np.ndarray, Ufunc: Callable) -> np.ndarray:
+    """The excitation on curved triangles as the equivalent field on the straight ones.
+
+    With T = dx/dy (3x2) from the straight to the curved triangle and G = T^T T, the force integral over the curved
+    triangle is the one over the straight triangle with the tangential field sqrt(det G) G^-1 T^T U(x(y)).
+
+    Args:
+        nodes (np.ndarray): The nodes (3, N)
+        tris (np.ndarray): The 6 node triangles (6, n)
+        Ufunc (Callable): The excitation as a function of the global coordinates
+
+    Returns:
+        np.ndarray: The equivalent field (3, nq, n) in global coordinates
+    """
+    points, _, tangents = tri6_quadrature(nodes, tris, CURVED_DPTS)
+    U = np.asarray(Ufunc(*points.reshape(3, -1))).reshape(points.shape)
+    p = nodes[:, tris[:3]]
+    straight = np.stack([p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]], axis=1)  # (3, 2, n)
+    # In the skew basis of the two triangle edges: the contravariant components of U are G^-1 t^T U
+    G = np.einsum("isqn,irqn->qnsr", tangents, tangents)
+    ratio = np.sqrt(np.linalg.det(G)) / np.linalg.norm(np.cross(straight[:, 0], straight[:, 1], axis=0), axis=0)
+    components = np.linalg.solve(G, np.einsum("isqn,iqn->qns", tangents, U)[..., None])[..., 0]
+    return np.einsum("isn,qns->iqn", straight, components) * ratio
+
+
 def assemble_robin_bc_bvec(
     field: Nedelec2,
     surf_triangle_indices: np.ndarray,
@@ -186,11 +224,15 @@ def assemble_robin_bc_bvec(
     Bvec = np.zeros((field.n_field,), dtype=np.complex128)
     vertices = field.mesh.nodes
 
-    xflat, yflat, zflat = robinbc.generate_points_3d(
-        vertices, field.mesh.tris, ROBIN_DPTS, surf_triangle_indices
-    )
-    U_global = Ufunc(xflat, yflat, zflat)
-    U_global_all = U_global.reshape((3, ROBIN_DPTS.shape[1], surf_triangle_indices.shape[0]))
+    nodes, tris = field.face_geometry(surf_triangle_indices)
+    if tris.shape[0] == 6:
+        U_global_all = _curved_forcing(nodes, tris, Ufunc)
+    else:
+        xflat, yflat, zflat = robinbc.generate_points_3d(
+            vertices, field.mesh.tris, ROBIN_DPTS, surf_triangle_indices
+        )
+        U_global = Ufunc(xflat, yflat, zflat)
+        U_global_all = U_global.reshape((3, ROBIN_DPTS.shape[1], surf_triangle_indices.shape[0]))
     Bvec = robinbc.compute_force_entries(
         vertices,
         field.mesh.tris,
@@ -216,7 +258,8 @@ def assemble_robin_bc(
     N = field.n_tri_dofs ** 2
     Bmat = np.zeros(surf_triangle_indices.shape[0] * N, dtype=np.complex128)
     Bmat = robinbc.compute_bc_entries(
-        vertices, field.mesh.tris, Bmat, surf_triangle_indices, gamma, field.dofcodes2d
+        vertices, field.mesh.tris, Bmat, surf_triangle_indices, gamma, field.dofcodes2d,
+        None if field.curved is None else field.curved.tri_displacements(surf_triangle_indices),
     )
     rows, cols = field.tri_rowcol(surf_triangle_indices, other_side=other_side)
     return Bmat, rows, cols

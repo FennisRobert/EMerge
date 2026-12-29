@@ -86,7 +86,7 @@ class PortMode(Saveable):
         d = hf.diadic
         if d is None:
             return 1.0
-        p = hf.nodes[:2, hf.tris]
+        p = hf.nodes[:2, hf.tris[:3]]
         area = 0.5 * np.abs((p[0, 1] - p[0, 0]) * (p[1, 2] - p[1, 0]) - (p[0, 2] - p[0, 0]) * (p[1, 1] - p[1, 0]))
         return complex(np.sum(area * 0.5 * (d[0, 0, :] + d[1, 1, :])) / np.sum(area))
 

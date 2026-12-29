@@ -163,7 +163,7 @@ class FaceResidualData:
             self.abc2[:, tri_ids] += np.array(bc.get_abccorr(k0))[:, None]
 
         if bc_has_matrix_term(bc) and isinstance(bc, WavePort):
-            modes = bc.get_modepf_kappa_all(k0, self.mesh.nodes, self.mesh.tris[:, tri_ids])
+            modes = bc.get_modepf_kappa_all(k0, *self.basis.face_geometry(tri_ids))
             for number, mode_profile, kappa in modes:
                 profile = self._evaluate(mode_profile, tri_ids)
                 overlap = -assemble_robin_bc_bvec(self.basis, tri_ids, mode_profile)

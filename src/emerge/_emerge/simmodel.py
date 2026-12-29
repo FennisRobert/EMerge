@@ -25,6 +25,7 @@ from .geo.modeler import Modeler
 from .physics.microwave.microwave_3d import Microwave3D
 from .physics.heatconduction.heatconduction_3d import HeatConduction3D
 from .mesh3d import Mesh3D
+from .curvature import gmsh_midpoints, project_midpoints
 from .mesher import Mesher, MeshError
 from .dataset import SimulationDataset
 from .plot.pyvista import PVDisplay
@@ -1229,10 +1230,11 @@ class Simulation:
             raise
 
         self._check_mesh_consistency()
+        midpoints = gmsh_midpoints() if self.settings.higher_order_elements else None
         self._apply_size_scaling()
         
         
-        self.mesh._pre_update(self.mesher._get_periodic_bcs(), 1/self._geo_scale_factor)
+        self.mesh._pre_update(self.mesher._get_periodic_bcs(), 1/self._geo_scale_factor, midpoints)
         if self.settings.safe_mode:
             self.mesh.diagnose()
 
@@ -1641,6 +1643,8 @@ class Simulation:
     # [Written by Claude]
     def _install_refined_mesh(self, mesh: Mesh3D) -> None:
         """Replace the simulation mesh by a locally refined one and reset mesh-dependent state."""
+        if self.settings.higher_order_elements:
+            mesh.curved_edges, mesh.curved_displacements = project_midpoints(mesh, 1 / self._geo_scale_factor)
         self.state.set_mesh(mesh)
         self.mw.reset(_reset_bc=False)
         if self.settings.safe_mode:

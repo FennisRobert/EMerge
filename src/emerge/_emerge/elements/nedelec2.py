@@ -24,6 +24,7 @@ from emsutil import Saveable
 from loguru import logger
 from ..compiled import MATHLIB
 from .dofsets import DoFSet
+from ..curvature import CurvedGeometry, quadratic_triangles
 
 ############### Nedelec2 Class
 
@@ -92,6 +93,9 @@ class Nedelec2(FEMBasis, Saveable):
         self._dof_mapping: dict[int, int] = dict()
         self._partitioned: bool = False
         self._split_tris: list[int] = []
+
+        # The curved elements, None if all elements are straight
+        self.curved: CurvedGeometry | None = None
         self.diagnose()
         
     def compute_global_dofcodes(self) -> np.ndarray:
@@ -411,6 +415,22 @@ class Nedelec2(FEMBasis, Saveable):
 
         return split_tets, split_tris, split_edges
 
+    # [Written by Claude]
+    def face_geometry(self, tri_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The nodes and triangles for integrals over a face, with 6 node triangles if it is curved."""
+        d = None if self.curved is None else self.curved.tri_displacements(tri_ids)
+        return quadratic_triangles(self.mesh.nodes, self.mesh.tris[:, tri_ids], d)
+
+    # [Written by Claude]
+    def _to_straight(
+        self, xs: np.ndarray, ys: np.ndarray, zs: np.ndarray, tet_mapping: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The points (3, n) in the straight elements, which of them are in curved ones and D = dx/dy there."""
+        xyz = np.array([xs, ys, zs])
+        if getattr(self, "curved", None) is None:
+            return xyz, np.zeros(0, dtype=np.int64), np.zeros((0, 3, 3))
+        return self.curved.to_straight(xyz, tet_mapping)
+
     def interpolate(
         self,
         field: np.ndarray,
@@ -426,8 +446,9 @@ class Nedelec2(FEMBasis, Saveable):
         """
 
         tetids = self._all_tet_ids
+        xyz, curved_points, D = self._to_straight(xs, ys, zs, tet_mapping)
         vals = MATHLIB.ned2_tet_interp(
-            np.array([xs, ys, zs]),
+            xyz,
             field,
             self.mesh.tets,
             self.mesh.tris,
@@ -440,6 +461,10 @@ class Nedelec2(FEMBasis, Saveable):
             tet_mapping,
             self.dofcodes3d
         )
+        if curved_points.size > 0:
+            # The field transforms with D^-T
+            vals = np.array(vals)
+            vals[:, curved_points] = np.linalg.solve(D.transpose(0, 2, 1), vals[:, curved_points].T[:, :, None])[:, :, 0].T
         n_zeros = np.isnan(vals).sum()
         if not usenan and n_zeros > 0:
             logger.debug(f"Converted {n_zeros} to zeros.")
@@ -461,8 +486,9 @@ class Nedelec2(FEMBasis, Saveable):
         Interpolates the curl of the field at the given points.
         """
         tetids = self._all_tet_ids
-        vals = vals = MATHLIB.ned2_tet_interp_curl(
-            np.array([xs, ys, zs]),
+        xyz, curved_points, D = self._to_straight(xs, ys, zs, tet_mapping)
+        vals = MATHLIB.ned2_tet_interp_curl(
+            xyz,
             field,
             self.mesh.tets,
             self.mesh.tris,
@@ -476,6 +502,10 @@ class Nedelec2(FEMBasis, Saveable):
             tet_mapping,
             self.dofcodes3d
         )
+        if curved_points.size > 0:
+            # The curl transforms with D / det(D)
+            vals = np.array(vals)
+            vals[:, curved_points] = np.einsum("nij,jn->in", D, vals[:, curved_points]) / np.linalg.det(D)
         n_zeros = np.isnan(vals).sum()
         if not usenan and n_zeros > 0:
             logger.debug(f"Converted {n_zeros} to zeros.")
@@ -496,6 +526,8 @@ class Nedelec2(FEMBasis, Saveable):
         vals = MATHLIB.index_interp(
             np.array([xs, ys, zs]), self.mesh.tets, self.mesh.nodes, tetids
         )
+        if getattr(self, "curved", None) is not None:
+            vals = self.curved.locate(np.array([xs, ys, zs]), vals)
 
         n_zeros = np.isnan(vals).sum()
 

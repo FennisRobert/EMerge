@@ -21,12 +21,22 @@
 
 ### New features
 
+- **Curved (second order) mesh elements.** Elements next to curved surfaces now follow the geometry instead of
+  flat facets, in the EM physics, its port modes and the far field. On the same mesh a coax line goes from 2% to
+  below 0.1% error in Z0 and a round cavity from 1.3% to 0.03% error in frequency. Only elements that touch a
+  curved material interface, outer wall or boundary condition are curved; the number of unknowns does not change.
+  Lumped ports and elements, absorbing, scattered-field and Floquet boundaries and periodic faces stay flat, as
+  does the 3D view. This is on by default: `model.settings.higher_order_elements = False` gives the old behaviour.
 - **`PCB(trace_direction=...)`** sets the side on which thick copper is extruded: 1 is up, 0 centered and -1 down.
   Give one value per layer, starting at layer 0 (bottom), e.g. `trace_direction=(-1, 1, -1, 1)`, or one value for
   all layers. `trace_direction=1` gives the old behaviour.
 
 ### Bug fixes
 
+- **The far field of conductors skipped part of the surface current.** The Stratton-Chu integral left out points
+  where E is below 0.1% of its maximum, also where H is large, as on PEC. The forward RCS of a PEC cylinder was up
+  to 30% too low. The criterion now includes H.
+- **Port modes with an anisotropic μ** used the tensor in global axes instead of the axes of the port.
 - **Two `ThinConductor` sheets one element apart** had too much loss (#120), about 20 to 35%. An element between the
   sheets got the DoFs of the same side on both sheets, while it lies on opposite sides of them. The side is now
   decided per edge and per face. The mesh topology for the CORVID solver had the same flaw, which only affected

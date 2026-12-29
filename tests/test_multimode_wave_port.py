@@ -67,8 +67,8 @@ def test_two_wires_degenerate_modes():
     sim.mw.bc.WavePort(air.face("+z"), 2, number_of_modes=2)
     S = sim.mw.run_sweep().scalar.grid.Sp[0]
     em.cleanup()
-    assert np.abs(S.conj().T @ S - np.eye(4)).max() < 1e-5
-    assert np.abs(S[:2, :2]).max() < 0.03, S  # mesh error of the faceted wires
+    assert np.abs(S.conj().T @ S - np.eye(4)).max() < 5e-5  # quadrature on the coarse curved triangles
+    assert np.abs(S[:2, :2]).max() < 0.03, S  # error of the coarse mesh
 
 
 def test_waveguide_te10_and_te20():

@@ -32,11 +32,14 @@ class AAAModel:
         self.residual = residual  # max fit error at the non-support samples
 
     def __call__(self, x: np.ndarray) -> np.ndarray:
+        d = x[:, None] - self.x[None, :]
+        # On a support point the model is 0/0 and has the support value. The 1/0 must not enter the matrix product:
+        # the BLAS of macOS (Accelerate) then returns NaN for other rows as well.
+        ix, jx = np.nonzero(d == 0)
+        d[ix, jx] = 1.0
+        C = 1.0 / d
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            C = 1.0 / (x[:, None] - self.x[None, :])
             R = (C @ (self.w[:, None] * self.F)) / (C @ self.w)[:, None]
-        # Evaluating exactly on a support point gives inf/inf
-        ix, jx = np.nonzero(x[:, None] == self.x[None, :])
         R[ix] = self.F[jx]
         return R
 

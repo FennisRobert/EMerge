@@ -171,8 +171,8 @@ fn surface_second_derivatives_of_a_quadratic_field() {
         // the result does not depend on the orientation of the triangle
         let t = order.map(|v| tv[v]);
         let q = if order[0] == 0 { [0, 1, 2, 3, 4, 5] } else { [1, 0, 2, 3, 5, 4] };
-        let ep = Array2::from_shape_fn((3, 6), |(k, p)| e[[k, q[p]]]);
-        let (cc, gd) = surface_second_derivatives(&t, &ep.view());
+        let ep = [0, 1, 2].map(|k| q.map(|p| e[[k, p]]));
+        let (cc, gd) = surface_second_derivatives(&t, &ep);
         for k in 0..3 {
             assert!((cc[k] - c64::new(1.0, 0.5) * [0.0, -1.0, 0.0][k]).norm() < 1e-12);
             assert!((gd[k] - c64::new(1.0, 0.5) * [0.0, 7.0, 0.0][k]).norm() < 1e-12);

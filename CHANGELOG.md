@@ -27,6 +27,10 @@
 
 ### Bug fixes
 
+- **Two `ThinConductor` sheets one element apart** had too much loss (#120), about 20 to 35%. An element between the
+  sheets got the DoFs of the same side on both sheets, while it lies on opposite sides of them. The side is now
+  decided per edge and per face. The mesh topology for the CORVID solver had the same flaw, which only affected
+  its convergence.
 - **PCB lumped elements on a layer below the top layer** were drawn at the top of the board, not connected to their
   trace. They are now at the height of the trace layer.
 - **Shunt elements of `lumped_element_from_sp`** take thick copper into account: they start at the face of the trace

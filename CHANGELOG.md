@@ -19,6 +19,9 @@
   functions that were not divided by the tet volume, so the current terms were negligible. The jumps over faces
   also added the two sides instead of subtracting them for many faces, because the normals were oriented with
   respect to the origin, and complex residuals were squared without conjugation.
+- **Evanescent modes of a `ModalPort` with a lossy substrate** were kept as candidates while the port modes are
+  followed over frequency, and logged with an impedance of many kΩ or an error about negative power. They were not
+  used in the simulation. They are now dropped, and the log states which mode every port uses at each frequency.
 - **AMR at several frequencies** used the conductor faces of the last frequency for all of them.
 
 ## 3.0.10 — changes since 3.0.9

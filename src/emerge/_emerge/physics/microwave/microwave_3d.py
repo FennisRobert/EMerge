@@ -1234,6 +1234,7 @@ class Microwave3D(GenericPhysics3D):
             freq (float): The frequency at which the modes are needed
         """
         k0 = 2 * np.pi * freq / 299792458
+        new = not port._tracks or k0 not in port.available_modes
         if not port._tracks:
             self._select_port_modes(port, freq)
         if k0 not in port.available_modes:
@@ -1248,6 +1249,11 @@ class Microwave3D(GenericPhysics3D):
                         self._track_port_step(port, f)
         if not isinstance(port, WavePort):
             self._check_modal_port_count(port, freq)
+        if new:
+            for i, mode in enumerate(port.get_modes(k0)):
+                Z0 = f", Z0 = {mode.Z0:.1f} Ω" if mode.modetype == "TEM" else ""
+                logger.info(f"Port {port.port_number} at {freq / 1e9:.4g} GHz uses mode {i + 1}: {mode.modetype}, "
+                            f"β = {complex(port.get_beta(k0, i + 1)):.2f} rad/m{Z0}")
 
     # [Written by Claude]
     def _select_port_modes(self, port: ModalPort, freq: float) -> None:
@@ -2059,6 +2065,11 @@ class Microwave3D(GenericPhysics3D):
         # [Written by Claude] A repeated analysis at the same frequency replaces the modes found before.
         port._discard_modes_at(k0)
 
+        # [Written by Claude] A tracking step or a WavePort asks for more modes than the port has. The port picks its
+        # modes from these candidates afterwards, so what is logged here is only of interest for debugging.
+        user_level = "INFO" if neff2_shifts is None else "DEBUG"
+        n_evanescent = 0
+
         # For each found mode
         for i in range(nmodes_found):
             # The E-field must
@@ -2073,6 +2084,13 @@ class Microwave3D(GenericPhysics3D):
             if np.imag(beta) > 0:
                 beta = np.conj(beta)
             # beta = min(k0 * np.sqrt(ermax * urmax), beta_base)
+
+            # [Written by Claude] A ModalPort only holds propagating modes. In a lossy port face an evanescent mode has
+            # a small Re(β), and so a tiny power of either sign: normalized to 1 W it had an impedance of many kΩ.
+            if not isinstance(port, WavePort) and np.real(beta**2) <= 0:
+                n_evanescent += 1
+                continue
+            logger.debug(f"Candidate mode {i + 1}/{nmodes_found}: β = {beta:.3f} rad/m")
 
             # The eigenproblem is solved for e_t = beta E_t and e_z = -j E_z (fields ~ exp(-j beta z)),
             # so E_t = e_t / beta and E_z = j e_z.
@@ -2280,7 +2298,7 @@ class Microwave3D(GenericPhysics3D):
                 elif impedance_type == "VI":
                     mode.Z0 = np.abs(voltage) / np.abs(current)
 
-                logger.info(f"Port Z0 = {mode.Z0:.1f} Ω ({impedance_type})")
+                logger.log(user_level, f"Candidate mode {i + 1}: Z0 = {mode.Z0:.1f} Ω ({impedance_type})")
 
         # [Written by Claude] In the order of the port; a user's analysis (no shifts) also by the alignment vectors
         self._align_degenerate_modes(port, k0)
@@ -2288,7 +2306,9 @@ class Microwave3D(GenericPhysics3D):
         found = len(port.available_modes.get(k0, []))
         if found == 0 and not isinstance(port, WavePort):
             logger.warning(f"Port {port.port_number}: no propagating mode at {freq / 1e9:.4g} GHz.")
-        logger.info(f"Port {port.port_number}: Modal analysis defined {found} port modes.")
+        if n_evanescent:
+            logger.debug(f"Port {port.port_number}: ignored {n_evanescent} evanescent mode(s), not used by a ModalPort.")
+        logger.log(user_level, f"Port {port.port_number}: modal analysis found {found} candidate mode(s).")
 
         T2 = time.time()
         logger.info(f"Elapsed time = {(T2 - T0):.2f} seconds.")

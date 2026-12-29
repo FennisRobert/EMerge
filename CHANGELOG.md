@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — changes since 3.0.10
+## 3.1.0 — changes since 3.0.10
 
 ### Changed behaviour
 
@@ -19,6 +19,19 @@
   bottom or an inner layer do not change. `FileBasedPCB` follows the same rule.
 - **Lumped ports of a PCB with thick copper** end at the facing sides of the copper instead of at the layer height.
 
+### Performance
+
+- **Matrix assembly of the EM solver is 5 times faster for the first frequency and about 13 times for the next ones**,
+  with half the peak memory. For 207k tetrahedra (1.36M unknowns, 8 threads): 2.0 to 0.40 s, then 1.07 to 0.08 s per
+  frequency, and 12.5 to 6.8 GB. The element matrices are added directly to the sparsity pattern, without a list of
+  separate entries. The volume matrices are used again while the materials have the same values; before, any
+  conductor in the model caused a new volume assembly at every frequency. The sparsity pattern is unchanged, the same
+  for all frequencies and read-only, and the matrix does not depend on the number of threads.
+- **The error indicator of adaptive mesh refinement is 7 times faster** and no longer stores the fields on all faces.
+  For 207k tetrahedra and 4 excitations: 0.51 to 0.07 s with 8 threads, 6.6 to 0.9 s with one. The steps around it
+  are faster as well: collecting the materials on the faces for the port modes (0.47 to 0.06 s) and
+  the topology of the refined mesh (1.14 to 0.26 s). The results are the same.
+
 ### New features
 
 - **Curved (second order) mesh elements.** Elements next to curved surfaces now follow the geometry instead of
@@ -33,6 +46,9 @@
 
 ### Bug fixes
 
+- **S-parameter curves of `run_adaptive_sweep` could stop halfway the frequency range on macOS.** When a frequency of
+  the dense grid was exactly a sampled one, `model_S` and `model_Smat` could return NaN for other, often all
+  higher, frequencies. The simulated data was not affected.
 - **The far field of conductors skipped part of the surface current.** The Stratton-Chu integral left out points
   where E is below 0.1% of its maximum, also where H is large, as on PEC. The forward RCS of a PEC cylinder was up
   to 30% too low. The criterion now includes H.

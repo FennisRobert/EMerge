@@ -21,7 +21,7 @@ from ...simulation_data import BaseDataset, DataContainer
 from ...elements.femdata import FEMBasis
 from dataclasses import dataclass
 import numpy as np
-from typing import Literal, Callable
+from typing import Literal, Callable, TYPE_CHECKING
 from loguru import logger
 from .adaptive_freq import SparamModel
 from .adaptive_sweep import RationalModel
@@ -35,6 +35,9 @@ from emsutil.emdata import EHField, EHFieldFF, DataStructure
 from ...file import Saveable
 from .bcs import background_field as bf
 from .bcs import LumpedElement
+
+if TYPE_CHECKING:
+    from .adaptive_mesh import FaceResidualData
 
 EMField = Literal[
     "er",
@@ -937,11 +940,11 @@ class MWField(Saveable):
         self._rel = False
         return ehfield
 
-    def _solution_quality(self, solve_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _solution_quality(self, faces: "FaceResidualData") -> tuple[np.ndarray, np.ndarray]:
+        """The error indicator and the longest edge of every tetrahedron, see compute_error_estimate."""
         from .adaptive_mesh import compute_error_estimate
 
-        error_tet, max_elem_size = compute_error_estimate(self, solve_ids)
-        return error_tet, max_elem_size
+        return compute_error_estimate(self, faces)
 
     def integrate(self, surface: FaceSelection, gqo: int = 4) -> EHField:
         """Interpolate the field at the Gauss quadrature points of a surface (deprecated, use int_surf).

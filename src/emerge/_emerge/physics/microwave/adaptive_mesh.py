@@ -16,10 +16,21 @@
 # <https://www.gnu.org/licenses/>.
 
 # Last Cleanup: 2026-03-XX
+from typing import Callable
+
 from .microwave_data import MWField
+from .assembly.emr_microwave import assemble_robin_bc_bvec
+from .assembly.system_pattern import bc_has_abc2_term, bc_has_matrix_term
+from .bcs import BoundaryCondition, FloquetPort, PortBC, RobinBC, WavePort
+from ...const import C0, MU0
+from ...mth.integrals import gaus_quad_tri
+from ...periodic import Periodic
 import numpy as np
 from loguru import logger
-from emr.adaptive_mesh import compute_error_single
+from emr.adaptive_mesh import compute_residuals
+from emr.robinbc import generate_points_3d
+
+FACE_DPTS = gaus_quad_tri(5)  # the face quadrature rule of emr.adaptive_mesh
 
 
 def print_sparam_matrix(pre: str, S: np.ndarray):
@@ -64,64 +75,195 @@ def compute_convergence(Sold: np.ndarray, Snew: np.ndarray) -> float:
     return amp_conv, mag_conv, phase_conv
 
 
-def compute_error_estimate(
-    field: MWField, pec_tris: list[int]
+# [Written by Claude]
+class FaceResidualData:
+    """The conditions the assembled system imposes on the mesh faces, for the residual error indicator.
+
+    Follows Assembler.assemble_freq_matrix. With F = μr⁻¹ ∇×E and the outward normal n, the boundary terms impose
+
+        n×F = γ E_t + c_curl ∇ₜ×∇ₜ×E - c_div ∇ₜ∇ₜ·E + U
+
+    where U holds the port excitation and the dense mode projections of a WavePort or FloquetPort. On a sheet
+    inside the mesh (e.g. a LumpedPort) the left hand side is the jump of n×F.
+
+    Attributes:
+        active: (n_tets,) False for the tets removed from the system (conductor interiors and voids).
+        kind: (n_tris,) FACE_SKIP, FACE_JUMP, FACE_SHEET or FACE_BOUNDARY.
+        gamma: (n_tris,) The Robin coefficient γ.
+        abc2: (2, n_tris) The second order ABC coefficients (c_curl, c_div).
+    """
+
+    # Same values as in emr/src/microwave/adaptive_mesh.rs
+    FACE_SKIP: int = 0
+    FACE_JUMP: int = 1
+    FACE_SHEET: int = 2
+    FACE_BOUNDARY: int = 3
+
+    def __init__(
+        self,
+        field: MWField,
+        bcs: list[BoundaryCondition],
+        pec_dofs: np.ndarray,
+        conductor_tets: np.ndarray,
+    ):
+        """Collects the face conditions of one frequency.
+
+        Args:
+            field (MWField): The solution
+            bcs (list[BoundaryCondition]): The boundary conditions it was solved with
+            pec_dofs (np.ndarray): The DoFs that were set to zero
+            conductor_tets (np.ndarray): The tets that were not assembled
+        """
+        mesh, basis = field.mesh, field.basis
+        self.mesh = mesh
+        self.basis = basis
+        self.k0: float = field.k0
+
+        self.active: np.ndarray = np.ones(mesh.n_tets, dtype=bool)
+        self.active[conductor_tets] = False
+        self.gamma: np.ndarray = np.zeros(mesh.n_tris, dtype=np.complex128)
+        self.abc2: np.ndarray = np.zeros((2, mesh.n_tris), dtype=np.complex128)
+
+        # Per term: the triangles, U at the quadrature points (3, NQ, n) and the excitation it belongs to
+        self._sources: list[tuple[np.ndarray, np.ndarray, int | float]] = []
+        # Per term: the triangles, the mode profile (3, NQ, n) and the row vector that projects a solution on it
+        self._projections: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+
+        robin = np.zeros(mesh.n_tris, dtype=bool)
+        for bc in bcs:
+            if isinstance(bc, RobinBC):
+                tri_ids = mesh.get_triangles(bc.tags)
+                robin[tri_ids] = True
+                self._add_condition(bc, tri_ids, field._der)
+
+        is_pec = np.zeros(basis.n_field, dtype=bool)
+        is_pec[pec_dofs] = True
+        skip = np.all(is_pec[basis.tri_to_field], axis=0)
+        for bc in bcs:
+            if isinstance(bc, Periodic):
+                skip[mesh.get_triangles(bc.face1.tags)] = True
+                skip[mesh.get_triangles(bc.face2.tags)] = True
+
+        # A face with one assembled tet is a boundary, also without a boundary condition (PMC: n×F = 0). A split
+        # sheet (ThinConductor) has its own field, and the same condition, on each side.
+        adjacent = mesh.tri_to_tet
+        n_sides = np.sum((adjacent >= 0) & self.active[np.maximum(adjacent, 0)], axis=0)
+        split = np.zeros(mesh.n_tris, dtype=bool)
+        split[np.asarray(basis._split_tris, dtype=np.int64)] = True
+        kind = np.where(robin, self.FACE_SHEET, self.FACE_JUMP)
+        kind[(n_sides == 1) | split] = self.FACE_BOUNDARY
+        kind[skip | (n_sides == 0)] = self.FACE_SKIP
+        self.kind: np.ndarray = kind.astype(np.int64)
+
+    def _add_condition(self, bc: RobinBC, tri_ids: np.ndarray, er: np.ndarray) -> None:
+        """Adds the terms of one boundary condition, see Assembler._assemble_robin_terms."""
+        k0 = self.k0
+        excited = isinstance(bc, PortBC) and bc._include_force and bc.driven
+        if bc_has_abc2_term(bc):
+            self.abc2[:, tri_ids] += np.array(bc.get_abccorr(k0))[:, None]
+
+        if bc_has_matrix_term(bc) and isinstance(bc, WavePort):
+            modes = bc.get_modepf_kappa_all(k0, self.mesh.nodes, self.mesh.tris[:, tri_ids])
+            for number, mode_profile, kappa in modes:
+                profile = self._evaluate(mode_profile, tri_ids)
+                overlap = -assemble_robin_bc_bvec(self.basis, tri_ids, mode_profile)
+                self._projections.append((tri_ids, profile, -1.0 / (1j * C0 * k0 * MU0 * kappa) * overlap))
+                if excited:
+                    self._sources.append((tri_ids, -2 * profile, number))
+            return
+
+        if bc_has_matrix_term(bc):
+            gamma = bc.get_gamma(k0)
+            if bc.material_correction:
+                gamma = gamma * np.sqrt(er[self.mesh.tri_to_tet[0, tri_ids]])
+            self.gamma[tri_ids] += gamma
+            if isinstance(bc, FloquetPort):
+                for i in range(bc.n_basis):
+                    def mode_field(x, y, z, i=i):
+                        return bc.basis_field(k0, i, x, y, "Exy")
+
+                    overlap = -np.conj(assemble_robin_bc_bvec(self.basis, tri_ids, mode_field))
+                    coeff = (bc.basis_gamma(k0, i) - bc.get_gamma(k0)) / bc.basis_norm(k0, i)
+                    self._projections.append((tri_ids, self._evaluate(mode_field, tri_ids), coeff * overlap))
+        if excited:
+            for number, Ufunc in bc._iter_modes(k0):
+                self._sources.append((tri_ids, self._evaluate(Ufunc, tri_ids), number))
+
+    def _evaluate(self, function: Callable, tri_ids: np.ndarray) -> np.ndarray:
+        """A global vector function at the face quadrature points of the triangles, as (3, NQ, n_tris)."""
+        x, y, z = generate_points_3d(self.mesh.nodes, self.mesh.tris, FACE_DPTS, tri_ids)
+        return np.asarray(function(x, y, z), dtype=np.complex128).reshape(3, FACE_DPTS.shape[1], len(tri_ids))
+
+    def sources(self, excitation: int | float, solution: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The term U of one solution.
+
+        Args:
+            excitation (int | float): The S-matrix index of the driven port mode
+            solution (np.ndarray): Its solution vector
+
+        Returns:
+            tuple[np.ndarray, np.ndarray]: Per triangle its column in U (-1 without one), and U (3, NQ, n)
+        """
+        terms = [(tri_ids, U) for tri_ids, U, number in self._sources if number == excitation]
+        terms += [(tri_ids, (row @ solution) * profile) for tri_ids, profile, row in self._projections]
+        index = np.full(self.mesh.n_tris, -1, dtype=np.int64)
+        if not terms:
+            return index, np.zeros((3, FACE_DPTS.shape[1], 0), dtype=np.complex128)
+        all_tris = np.unique(np.concatenate([tri_ids for tri_ids, _ in terms]))
+        index[all_tris] = np.arange(len(all_tris))
+        U = np.zeros((3, FACE_DPTS.shape[1], len(all_tris)), dtype=np.complex128)
+        for tri_ids, values in terms:
+            U[:, :, index[tri_ids]] += values
+        return index, U
+
+
+# [Written by Claude]
+def compute_residual_terms(
+    field: MWField, faces: FaceResidualData, excitation: int | float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Top level function to compute the EM error of a field solution.
+    """The squared terms of the residual error indicator of one excitation.
 
     Args:
         field (MWField): The MWField object to analyse
-        pec_tris (list[int]): A list of triangles that ought to be considered PEC (non-neighbouring.)
+        faces (FaceResidualData): The conditions on the mesh faces
+        excitation (int | float): The S-matrix index of the excitation
 
     Returns:
-        np.ndarray, np.ndarray: The error estimate in an (Ntet,) float array and the tetrahedral size value.
+        tuple[np.ndarray, np.ndarray]: The volume, charge, interior face and boundary face terms (4, n_tets), and
+        the longest edge of every tet
     """
-    mesh = field.mesh
+    mesh, basis = field.mesh, field.basis
+    solution = field._fields[excitation]
+    source_index, source = faces.sources(excitation, solution)
+    return compute_residuals(
+        mesh.nodes, mesh.tets, mesh.tris, mesh.edges, solution, mesh.edge_lengths, mesh.areas,
+        mesh.tet_to_edge, mesh.tet_to_tri, mesh.tri_to_edge, mesh.tri_to_tet, basis.tet_to_field,
+        field._der, field._dur, faces.active, faces.kind, faces.gamma, faces.abc2, source_index, source,
+        field.k0, basis.dofcodes3d,
+    )
 
-    nodes = mesh.nodes
-    tris = mesh.tris
-    tets = mesh.tets
-    edges = mesh.edges
-    centers = mesh.centers
 
-    As = mesh.areas
-    tet_to_edge = mesh.tet_to_edge
-    tet_to_tri = mesh.tet_to_tri
-    tri_centers = mesh.tri_centers
-    tri_to_tet = mesh.tri_to_tet
-    tet_to_field = field.basis.tet_to_field
-    dofcodes3d = field.basis.dofcodes3d  # NEW: needed for generic DOF dispatch
-    er = field._der
-    ur = field._dur
+def compute_error_estimate(field: MWField, faces: FaceResidualData) -> tuple[np.ndarray, np.ndarray]:
+    """The FERRET-1 residual error indicator of every tetrahedron.
 
-    Ls = mesh.edge_lengths
+    Per excitation p the indicator is the energy residual
 
-    pec_tris = np.sort(np.unique(np.array(pec_tris))).astype(np.int64)
+        η²(K,p) = h_K² ‖∇×μr⁻¹∇×E - k0² εr E‖² + h_K² k0² ‖∇·(εr E)‖²
+                + ½ Σ_F h_F (‖[n×μr⁻¹∇×E]‖² + k0² ‖[n·εr E]‖²)     (interior faces)
+                + Σ_F h_F ‖g‖²                                      (boundary faces, g: see FaceResidualData)
 
-    errors = []
-    for key in field._fields.keys():
-        excitation = field._fields[key]
-        error, sizes = compute_error_single(
-            nodes,
-            tets,
-            tris,
-            edges,
-            centers,
-            excitation,
-            Ls,
-            As,
-            tet_to_edge,
-            tet_to_tri,
-            tri_centers,
-            tri_to_tet,
-            tet_to_field,
-            er,
-            ur,
-            pec_tris,
-            field.k0,
-            dofcodes3d,
-        )
-        errors.append(error)
+    and η(K) = sqrt(Σ_p η²(K,p)). The error of every S-parameter is bounded by products of the local energy errors
+    of two excitations, so the sum over the excitations covers the whole S-matrix.
 
-    error = np.max(np.array(errors), axis=0)
-    return error, sizes
+    Args:
+        field (MWField): The MWField object to analyse
+        faces (FaceResidualData): The conditions on the mesh faces
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: The error indicator and the longest edge of every tet, both (n_tets,)
+    """
+    eta2 = np.zeros(field.mesh.n_tets)
+    for excitation in field._fields:
+        terms, sizes = compute_residual_terms(field, faces, excitation)
+        eta2 += np.sum(terms, axis=0)
+    return np.sqrt(eta2), sizes

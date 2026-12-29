@@ -140,3 +140,59 @@ def test_aura_reflex_edge_on_sphere():
     on = np.unique(np.asarray(res.face_tris)[np.asarray(res.face_tri_tags) == 7])
     r = np.linalg.norm(np.asarray(res.nodes)[on], axis=1)
     assert np.allclose(r, 1.0, atol=1e-12), r
+
+
+# [Written by Claude]
+def test_error_indicator_residuals():
+    """The residuals of the error indicator vanish with the mesh size, on the ports, the second order ABC and a
+    lumped port sheet. A wrong scale or sign of any term leaves a residual as large as the excitation."""
+    import emerge as em
+    import numpy as np
+    from emerge._emerge.physics.microwave.adaptive_mesh import FaceResidualData, compute_residual_terms
+
+    def waveguide(port):
+        def build(model):
+            box = em.geo.Box(0.02286, 0.02, 0.01016)
+            model.commit_geometry()
+            return lambda: [getattr(model.mw.bc, port)(box.face(s), i + 1) for i, s in enumerate(("front", "back"))]
+        return build
+
+    def dipole(model):
+        w = 0.02
+        box = em.geo.Box(2 * w, 2 * w, 2 * w, position=(-w, -w, -w))
+        plate = em.geo.Plate(np.array([-0.002, 0, -0.003]), np.array([0.004, 0, 0]), np.array([0, 0, 0.006]))
+        model.commit_geometry()
+
+        def assign():
+            model.mw.bc.LumpedPort(plate, 1, width=0.004, height=0.006, direction=em.ZAX, Z0=50)
+            model.mw.bc.AbsorbingBoundary(box.boundary())
+        return assign
+
+    def residuals(build, resolution):
+        em.cleanup()
+        model = em.Simulation("Residuals", loglevel="ERROR")
+        assign = build(model)
+        model.mw.set_resolution(resolution)
+        model.mw.set_frequency_range(9e9, 10e9, 2)
+        model.generate_mesh()
+        assign()
+        data, faces = model.mw._run_adaptive_mesh(1, 10e9)
+        field = data.field[-1]
+        norms = np.sqrt(compute_residual_terms(field, faces, 1)[0].sum(axis=1))
+        # The same without the excitation: the size of the port term
+        faces._sources = []
+        no_source = np.sqrt(compute_residual_terms(field, faces, 1)[0].sum(axis=1))
+        return norms, no_source, faces
+
+    for port in ("RectangularWaveguide", "ModalPort", "WavePort"):
+        coarse, _, _ = residuals(waveguide(port), 0.4)
+        fine, no_source, _ = residuals(waveguide(port), 0.1)
+        assert np.all(fine < 0.4 * coarse), (port, coarse, fine)
+        assert fine[3] < 0.03 * no_source[3], (port, fine, no_source)
+
+    coarse, _, _ = residuals(dipole, 0.4)
+    fine, no_source, faces = residuals(dipole, 0.2)
+    assert np.any(faces.kind == FaceResidualData.FACE_SHEET)
+    assert np.all(fine < 0.85 * coarse), (coarse, fine)
+    assert fine[2] < 0.7 * no_source[2], (fine, no_source)
+    em.cleanup()

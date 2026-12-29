@@ -43,6 +43,7 @@ from .bcs.portmode import PortMode
 from .bcs.mode_gauge import GAUGE_QUALITY_WARNING, canonical_mode_factor, port_face_quadrature
 
 from .microwave_data import MWData
+from .adaptive_mesh import FaceResidualData
 from .adaptive_sweep import AdaptiveFrequencySampler
 from .assembly.assembler import Assembler
 from .port_functions import compute_avg_power_flux, compute_port_power_flux, compute_cross_power_flux, compute_modal_power_flux
@@ -2952,7 +2953,7 @@ class Microwave3D(GenericPhysics3D):
 
     def _run_adaptive_mesh(
         self, iteration: int, frequency: float, automatic_modal_analysis: bool = True, nthreads: int | None = None
-    ) -> tuple[MWData, list[int]]:
+    ) -> tuple[MWData, FaceResidualData]:
         """Executes a frequency domain study
 
         The study is distributed over "n_workers" workers.
@@ -2973,7 +2974,7 @@ class Microwave3D(GenericPhysics3D):
             SimulationError: An error associated witha a problem during the simulation.
 
         Returns:
-            MWSimData: The dataset.
+            tuple[MWData, FaceResidualData]: The dataset and the face conditions for the error estimate.
 
         Note: this intentionally never sets self._completed. That flag means
         "a simulation actually finished" and gates whether saved files may be
@@ -3057,7 +3058,10 @@ class Microwave3D(GenericPhysics3D):
         self.solveroutine.reset()
         ### Compute S-parameters and return
         self._post_process([job], [mats])
-        return self.data, job._pec_tris
+        faces = FaceResidualData(
+            self.data.field[-1], self.bc.boundary_conditions, job._pec_dofs, job._conductor_tets
+        )
+        return self.data, faces
 
     def eigenmode(
         self,

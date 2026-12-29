@@ -1531,9 +1531,10 @@ class Simulation:
         for step in range(1, max_steps + 1):
             self.data.sim.new(iter_step=step)
 
-            fields, Smats = [], []
+            fields, face_data, Smats = [], [], []
             for sf in sim_freqs:
-                data, solve_ids = self.mw._run_adaptive_mesh(step, sf, nthreads=nthreads)
+                data, faces = self.mw._run_adaptive_mesh(step, sf, nthreads=nthreads)
+                face_data.append(faces)
                 fields.append(data.field[-1])
                 Smats.append(data.scalar[-1].Sp)
             S_matrices.append(Smats)
@@ -1574,7 +1575,7 @@ class Simulation:
             t_est = time.perf_counter()
             errors = np.empty((self.mesh.n_tets, NF), dtype=np.float64)
             for i in range(NF):
-                errors[:, i], _ = fields[i]._solution_quality(solve_ids)
+                errors[:, i], _ = fields[i]._solution_quality(face_data[i])
             error_current = np.max(errors, axis=1)
             logger.info(f"Pass {step}: error estimate done in {time.perf_counter() - t_est:.2f} s")
 

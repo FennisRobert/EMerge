@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — changes since 3.0.10
+
+### Changed behaviour
+
+- **New error indicator for adaptive mesh refinement (FERRET-1).** `adaptive_mesh_refinement` now selects the
+  tetrahedra to refine with a standard energy residual: the volume and charge residuals, the jumps of n×H and n·D
+  over the faces, and the violation of the boundary conditions on ports, absorbing boundaries (also second order),
+  impedance surfaces and lumped ports. The squares of all excitations are summed instead of taking the largest.
+  AMR therefore gives different meshes than 3.0.10. On a WR-90 inductive iris the S-parameter error at 20k
+  tetrahedra is about 5 times smaller. On a patch antenna, whose error sits in the charge at the metal edges, the
+  convergence is smoother but the error at equal mesh size was 2 to 4 times larger.
+
+
+### Bug fixes
+
+- **The AMR error estimate used only the charge residual.** The field and its curl were evaluated with basis
+  functions that were not divided by the tet volume, so the current terms were negligible. The jumps over faces
+  also added the two sides instead of subtracting them for many faces, because the normals were oriented with
+  respect to the origin, and complex residuals were squared without conjugation.
+- **AMR at several frequencies** used the conductor faces of the last frequency for all of them.
+
 ## 3.0.10 — changes since 3.0.9
 
 ### New features

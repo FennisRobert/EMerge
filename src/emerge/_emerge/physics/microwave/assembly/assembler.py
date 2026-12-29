@@ -402,17 +402,15 @@ class Assembler:
 
     def _collect_pec_dofs(
         self, field: Nedelec2, mesh, bcs: list[BoundaryCondition], conductor_tets: np.ndarray, cond: np.ndarray
-    ) -> tuple[set[int], list[int]]:
+    ) -> set[int]:
         """Collects PEC degrees of freedom from volumetric conductors and
-        explicit PEC boundary conditions. Returns (pec_dof_ids, pec_tri_ids).
+        explicit PEC boundary conditions.
         """
         pec_ids: list[int] = []
-        pec_tris: list[int] = []
 
         # Step 1: Add all conductor tet DoF as PEC (0-field)
         for itet in conductor_tets:
             pec_ids.extend(field.tet_to_field[:, itet])
-            pec_tris.extend(field.mesh.tet_to_tri[:, itet])
 
         pec_ids_set = set(pec_ids)
 
@@ -431,7 +429,6 @@ class Assembler:
             edge_ids = mesh.tri_to_edge[:, tri_ids].flatten()
             pec_ids_set.update(field.edge_to_field[:, edge_ids].flatten())
             pec_ids_set.update(field.tri_to_field[:, tri_ids].flatten())
-            pec_tris.extend(tri_ids)
 
         # Step 4: add back the surface DoFs of PEC volumes, which step 2 freed if a SurfaceImpedance was assigned
         pec_dofs = np.unique(field.tet_to_field[:, np.flatnonzero(cond[0,0,:] > self.settings.mw_3d_peclim)].flatten())
@@ -455,7 +452,7 @@ class Assembler:
                 for j in face_pos:
                     pec_ids_set.update(field.tri_to_field[3 * field.nedof + j, tri_ids].tolist())
 
-        return pec_ids_set, pec_tris
+        return pec_ids_set
 
 
     def _prepare_system(
@@ -864,7 +861,7 @@ class Assembler:
                 port_vectors[mat_index] = np.zeros((NF,), dtype=np.complex128)
 
         logger.debug(" - Implementing PEC Boundary Conditions.")
-        pec_ids, pec_tris = self._collect_pec_dofs(field, mesh, bcs, conductor_tets, cond)
+        pec_ids = self._collect_pec_dofs(field, mesh, bcs, conductor_tets, cond)
 
         K_data = system.a_plus_alpha_b(E, B, -K0 ** 2)
         if len(robin_bcs) > 0:
@@ -893,7 +890,8 @@ class Assembler:
         )
 
         simjob.solve_ids = solve_ids
-        simjob._pec_tris = pec_tris
+        simjob._pec_dofs = np.fromiter(pec_ids, dtype=np.int64, count=len(pec_ids))
+        simjob._conductor_tets = conductor_tets
 
         if has_periodic:
             simjob.P = Pmat
@@ -943,7 +941,7 @@ class Assembler:
         )
 
         logger.debug("Implementing PEC Boundary Conditions.")
-        pec_ids, pec_tris = self._collect_pec_dofs(field, mesh, bcs, conductor_tets, cond)
+        pec_ids = self._collect_pec_dofs(field, mesh, bcs, conductor_tets, cond)
 
         background_fields: dict[tuple[float, float], np.ndarray] = {}
 
@@ -1021,7 +1019,7 @@ class Assembler:
         system, E, B = self._prepare_system(field, er, ur, conductor_tets, robin_bcs, use_cache=False)
 
         logger.debug("Implementing PEC Boundary Conditions.")
-        pec_ids, _ = self._collect_pec_dofs(field, mesh, bcs, conductor_tets, cond)
+        pec_ids = self._collect_pec_dofs(field, mesh, bcs, conductor_tets, cond)
 
         # Eigenmode assembly has no excitation vectors.
         mass_data = B.copy()

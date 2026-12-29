@@ -21,7 +21,7 @@ from __future__ import annotations
 from typing import Callable
 import numpy as np
 from scipy.sparse import csc_matrix, csr_matrix
-from emr import curlcurl, generalized_eigen_hb, robinbc, robin_abc_order2, periodicbc
+from emr import curlcurl, generalized_eigen_hb, robinbc, robin_abc_order2, periodicbc, volume_assembly
 from ....elements import Nedelec2
 from ....elements.nedleg2 import NedelecLegrange2
 from ....mth.csc_cast import CSCMapping
@@ -46,58 +46,36 @@ def _curved_tets(field: Nedelec2) -> tuple[np.ndarray, np.ndarray] | tuple[None,
     return field.curved.tets, field.curved.displacements
 
 
-def tet_mass_stiffness_matrices(
+# [Written by Claude]
+def add_volume_matrices(
     field: Nedelec2,
     er: np.ndarray,
     ur: np.ndarray,
-    conductor_tets: np.ndarray,
-    cscmap: CSCMapping | None = None,
-) -> tuple[np.ndarray, np.ndarray, CSCMapping]:
-    """Computes the curl-curl Nedelec-2 mass and stiffness matrices
+    tets: np.ndarray,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    E: np.ndarray | None,
+    B: np.ndarray | None,
+) -> None:
+    """Adds the curl-curl (stiffness) and mass matrices of the given tets to data arrays of a fixed CSC pattern.
+
+    Raises a ValueError if an element couples DoFs that are not coupled in the pattern.
 
     Args:
-        field (Nedelec2): The Nedelec2 Field object
-        er (np.ndarray): a 3x3xN array with permittivity tensors
-        ur (np.ndarray): a 3x3xN array with permeability tensors
-
-    Returns:
-        tuple[csr_matrix, csr_matrix]: The stiffness and mass matrix.
+        field (Nedelec2): The basis
+        er (np.ndarray): The permittivity tensors (3, 3, n_tets)
+        ur (np.ndarray): The permeability tensors (3, 3, n_tets)
+        tets (np.ndarray): The indices of the tets to assemble
+        indptr (np.ndarray): The column pointers of the pattern
+        indices (np.ndarray): The row indices of the pattern, sorted in every column
+        E (np.ndarray | None): The data array of the curl-curl matrix, None to skip it
+        B (np.ndarray | None): The data array of the mass matrix, None to skip it
     """
-    tets = field.mesh.tets
-    tris = field.mesh.tris
-    edges = field.mesh.edges
-    nodes = field.mesh.nodes
-
-    tet_to_field = field.tet_to_field
-    tet_to_edge = field.mesh.tet_to_edge
-    tet_to_tri = field.mesh.tet_to_tri
-
-    if field.n_field >= 2**31:
-        raise ValueError(f"{field.n_field} degrees of freedom: the assembly indexes DoFs with int32 (at most 2^31 - 1).")
-    tet_assy = np.arange(tets.shape[1])
-    if conductor_tets.shape[0] > 0:
-        tet_assy = np.delete(tet_assy, conductor_tets)
-    #t0 = time.time()
-    dataE, dataB, rows, cols = curlcurl._matrix_builder(
-        nodes,
-        tets,
-        tris,
-        edges,
-        tet_to_field,
-        tet_to_edge,
-        tet_to_tri,
-        ur,
-        er,
-        tet_assy,
-        field.dofcodes3d,
-        cscmap is None,  # [Written by Claude] rows/cols (int32) only to build a new COO→CSC mapping
-        *_curved_tets(field),
+    mesh = field.mesh
+    volume_assembly.assemble_volume(
+        mesh.nodes, mesh.tets, mesh.tris, mesh.edges, field.tet_to_field, mesh.tet_to_edge, mesh.tet_to_tri,
+        tets, field.dofcodes3d, indptr, indices, ur, E, er, B, *_curved_tets(field),
     )
-    #logger.debug(f' - Assembly speed: {(field.ntets -len(conductor_tets))/(t1-t0):.1f} tets/s')
-
-    if cscmap is None:
-        cscmap = CSCMapping.from_rowcol(rows, cols, field.n_field)
-    return dataE, dataB, cscmap
 
 
 def tet_mass_stiffness_matrices_subdom(

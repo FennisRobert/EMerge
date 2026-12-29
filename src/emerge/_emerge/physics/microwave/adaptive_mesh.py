@@ -16,7 +16,7 @@
 # <https://www.gnu.org/licenses/>.
 
 # Last Cleanup: 2026-03-XX
-from typing import Callable
+from typing import Callable, Sequence
 
 from .microwave_data import MWField
 from .assembly.emr_microwave import assemble_robin_bc_bvec
@@ -194,49 +194,52 @@ class FaceResidualData:
         x, y, z = generate_points_3d(self.mesh.nodes, self.mesh.tris, FACE_DPTS, tri_ids)
         return np.asarray(function(x, y, z), dtype=np.complex128).reshape(3, FACE_DPTS.shape[1], len(tri_ids))
 
-    def sources(self, excitation: int | float, solution: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """The term U of one solution.
+    def sources(
+        self, excitations: Sequence[int | float], solutions: Sequence[np.ndarray]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The term U of a number of solutions.
 
         Args:
-            excitation (int | float): The S-matrix index of the driven port mode
-            solution (np.ndarray): Its solution vector
+            excitations (Sequence[int | float]): The S-matrix indices of the driven port modes
+            solutions (Sequence[np.ndarray]): Their solution vectors
 
         Returns:
-            tuple[np.ndarray, np.ndarray]: Per triangle its column in U (-1 without one), and U (3, NQ, n)
+            tuple[np.ndarray, np.ndarray]: Per triangle its column in U (-1 without one), and U (n_exc, 3, NQ, n)
         """
-        terms = [(tri_ids, U) for tri_ids, U, number in self._sources if number == excitation]
-        terms += [(tri_ids, (row @ solution) * profile) for tri_ids, profile, row in self._projections]
+        # Per term: the excitation it belongs to, the triangles, its amplitude and U
+        terms = []
+        for i, (excitation, solution) in enumerate(zip(excitations, solutions)):
+            terms += [(i, tri_ids, 1.0, U) for tri_ids, U, number in self._sources if number == excitation]
+            terms += [(i, tri_ids, row @ solution, profile) for tri_ids, profile, row in self._projections]
         index = np.full(self.mesh.n_tris, -1, dtype=np.int64)
-        if not terms:
-            return index, np.zeros((3, FACE_DPTS.shape[1], 0), dtype=np.complex128)
-        all_tris = np.unique(np.concatenate([tri_ids for tri_ids, _ in terms]))
+        all_tris = np.unique(np.concatenate([tri_ids for _, tri_ids, _, _ in terms])) if terms else np.zeros(0, int)
         index[all_tris] = np.arange(len(all_tris))
-        U = np.zeros((3, FACE_DPTS.shape[1], len(all_tris)), dtype=np.complex128)
-        for tri_ids, values in terms:
-            U[:, :, index[tri_ids]] += values
+        U = np.zeros((len(excitations), 3, FACE_DPTS.shape[1], len(all_tris)), dtype=np.complex128)
+        for i, tri_ids, amplitude, values in terms:
+            U[i][:, :, index[tri_ids]] += amplitude * values
         return index, U
 
 
 # [Written by Claude]
 def compute_residual_terms(
-    field: MWField, faces: FaceResidualData, excitation: int | float
+    field: MWField, faces: FaceResidualData, *excitations: int | float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The squared terms of the residual error indicator of one excitation.
+    """The squared terms of the residual error indicator, summed over the excitations.
 
     Args:
         field (MWField): The MWField object to analyse
         faces (FaceResidualData): The conditions on the mesh faces
-        excitation (int | float): The S-matrix index of the excitation
+        *excitations (int | float): The S-matrix indices of the excitations
 
     Returns:
         tuple[np.ndarray, np.ndarray]: The volume, charge, interior face and boundary face terms (4, n_tets), and
         the longest edge of every tet
     """
     mesh, basis = field.mesh, field.basis
-    solution = field._fields[excitation]
-    source_index, source = faces.sources(excitation, solution)
+    solutions = [field._fields[excitation] for excitation in excitations]
+    source_index, source = faces.sources(excitations, solutions)
     return compute_residuals(
-        mesh.nodes, mesh.tets, mesh.tris, mesh.edges, solution, mesh.edge_lengths, mesh.areas,
+        mesh.nodes, mesh.tets, mesh.tris, mesh.edges, solutions, mesh.edge_lengths, mesh.areas,
         mesh.tet_to_edge, mesh.tet_to_tri, mesh.tri_to_edge, mesh.tri_to_tet, basis.tet_to_field,
         field._der, field._dur, faces.active, faces.kind, faces.gamma, faces.abc2, source_index, source,
         field.k0, basis.dofcodes3d,
@@ -262,8 +265,5 @@ def compute_error_estimate(field: MWField, faces: FaceResidualData) -> tuple[np.
     Returns:
         tuple[np.ndarray, np.ndarray]: The error indicator and the longest edge of every tet, both (n_tets,)
     """
-    eta2 = np.zeros(field.mesh.n_tets)
-    for excitation in field._fields:
-        terms, sizes = compute_residual_terms(field, faces, excitation)
-        eta2 += np.sum(terms, axis=0)
-    return np.sqrt(eta2), sizes
+    terms, sizes = compute_residual_terms(field, faces, *field._fields)
+    return np.sqrt(np.sum(terms, axis=0)), sizes

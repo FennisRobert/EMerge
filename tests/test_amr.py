@@ -196,3 +196,46 @@ def test_error_indicator_residuals():
     assert np.all(fine < 0.85 * coarse), (coarse, fine)
     assert fine[2] < 0.7 * no_source[2], (fine, no_source)
     em.cleanup()
+
+
+# [Written by Claude]
+def test_error_indicator_excitations_and_threads():
+    """The indicator of all excitations is the sum of the separate ones, and does not depend on the thread count."""
+    import emerge as em
+    import emr
+    import numpy as np
+    from emerge._emerge.physics.microwave.adaptive_mesh import compute_error_estimate, compute_residual_terms
+
+    em.cleanup()
+    model = em.Simulation("Excitations", loglevel="ERROR")
+    box = em.geo.Box(0.02286, 0.03, 0.01016)
+    model.commit_geometry()
+    model.mw.set_resolution(0.2)
+    model.mw.set_frequency_range(9e9, 10e9, 2)
+    model.generate_mesh()
+    model.mw.bc.WavePort(box.face("front"), 1)
+    model.mw.bc.ModalPort(box.face("back"), 2)
+    data, faces = model.mw._run_adaptive_mesh(1, 10e9)
+    field = data.field[-1]
+    threads = emr.pool.get_num_threads()
+    try:
+        results = []
+        for n in (1, 3):
+            emr.pool.set_num_threads(n)
+            results.append(compute_error_estimate(field, faces)[0])
+        np.testing.assert_array_equal(*results)
+    finally:
+        emr.pool.set_num_threads(threads)
+    separate = [compute_residual_terms(field, faces, i)[0] for i in (1, 2)]
+    together, _ = compute_residual_terms(field, faces, 1, 2)
+    np.testing.assert_allclose(together, separate[0] + separate[1], rtol=1e-12)
+    np.testing.assert_allclose(results[0] ** 2, together.sum(axis=0), rtol=1e-12)
+
+    field._fields[2] = field._fields[2] * np.nan
+    try:
+        compute_error_estimate(field, faces)
+    except ValueError as e:
+        assert "Non-finite" in str(e)
+    else:
+        raise AssertionError("A NaN solution must raise an error")
+    em.cleanup()

@@ -32,6 +32,14 @@ impl<T: Copy + std::ops::AddAssign> SyncPtr<T> {
         *self.0.add(i) = value;
     }
 
+    /// Pointer to offset i.
+    ///
+    /// # Safety
+    /// `i` must be in bounds.
+    pub unsafe fn at(&self, i: usize) -> *mut T {
+        self.0.add(i)
+    }
+
     /// Adds value at offset i. Caller guarantees no other thread touches i.
     ///
     /// # Safety
@@ -64,6 +72,7 @@ fn emr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodule(m, "index_interp", compiled::index_interp::register)?;
     add_submodule(m, "ccbf", compiled::ccbf_py::register)?;
     add_submodule(m, "curlcurl", microwave::curlcurl::register)?;
+    add_submodule(m, "volume_assembly", microwave::volume_assembly::register)?; // [Written by Claude]
     add_submodule(m, "generalized_eigen_hb", microwave::generalized_eigen_hb::register)?;
     add_submodule(m, "robinbc", microwave::robinbc::register)?;
     add_submodule(m, "robin_abc_order2", microwave::robin_abc_order2::register)?;

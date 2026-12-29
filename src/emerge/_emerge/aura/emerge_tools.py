@@ -20,14 +20,10 @@ from __future__ import annotations
 from typing import Any, Callable, Sequence, Union
 
 import numpy as np
+from emr import mesh3d as _emr_mesh
 
 from . import RefineResult, quality, refine
 from .brep import BrepSnapshot
-
-# Order in which EMerge enumerates the 6 edges and 4 faces of a tet (0-based
-# version of _idset1/_idset2 in Mesh3D._pre_update).
-_TET_EDGES = ((0, 1), (0, 2), (0, 3), (1, 2), (3, 1), (2, 3))
-_TET_TRIS = ((0, 1, 2), (0, 2, 3), (0, 3, 1), (1, 2, 3))
 
 # Geometry-level attributes that refinement does not change.
 _GEOMETRY_ATTRS = (
@@ -66,19 +62,9 @@ def build_topology(mesh: Any, nodes: np.ndarray, tets: np.ndarray) -> None:
     mesh.tets = tets
     mesh.centers = (nodes[:, tets[0]] + nodes[:, tets[1]] + nodes[:, tets[2]] + nodes[:, tets[3]]) / 4
 
-    # Edges: unique sorted node pairs, lexicographically ordered (== sorted(set)).
-    pe = np.stack([np.sort(np.stack([tets[i], tets[j]]), axis=0) for i, j in _TET_EDGES])  # (6, 2, M)
-    pe = pe.transpose(0, 2, 1).reshape(-1, 2)  # row k*M + itet
-    edges, e_inv = np.unique(pe, axis=0, return_inverse=True)
-    mesh.edges = edges.T.copy()
-    mesh.tet_to_edge = e_inv.reshape(6, nT)
-
-    # Triangles: unique sorted node triples.
-    pt = np.stack([np.sort(np.stack([tets[i], tets[j], tets[k]]), axis=0) for i, j, k in _TET_TRIS])
-    pt = pt.transpose(0, 2, 1).reshape(-1, 3)
-    tris, t_inv = np.unique(pt, axis=0, return_inverse=True)
-    mesh.tris = tris.T.copy()
-    mesh.tet_to_tri = t_inv.reshape(4, nT)
+    # Edges and triangles: unique sorted node pairs and triples, lexicographically ordered
+    mesh.edges, mesh.tris = _emr_mesh.extract_edges_tris(tets)
+    mesh.tet_to_edge, mesh.tet_to_tri = _emr_mesh.tet_to_edge_tri(tets, mesh.edges, mesh.tris)
     nR = mesh.tris.shape[1]
 
     # Tri -> Tet (same algorithm as _pre_update)
@@ -93,7 +79,7 @@ def build_topology(mesh: Any, nodes: np.ndarray, tets: np.ndarray) -> None:
     mesh.tri_to_tet[1, sorted_tris[first_idx[mask2]]] = sorted_tets[first_idx[mask2] + 1]
 
     # Tri -> Edge
-    keys = edges[:, 0].astype(np.int64) * nN + edges[:, 1]  # already sorted ascending
+    keys = mesh.edges[0] * nN + mesh.edges[1]  # already sorted ascending
 
     def _lookup_edge(a, b):
         k = np.minimum(a, b).astype(np.int64) * nN + np.maximum(a, b)
@@ -154,7 +140,6 @@ def mesh_to_aura_inputs(mesh: Any, periodic: Periodic | None = None) -> dict[str
 
 def _find_columns(table: np.ndarray, rows: np.ndarray) -> np.ndarray:
     """[Written by Claude] Column of table (K, N) for every vertex tuple in rows (M, K); raises if one is missing."""
-    from emr import mesh3d as _emr_mesh
     from ..mesh3d import _MISSING_ID as _MISSING
 
     rows = np.asarray(rows, dtype=np.int64).reshape(-1, table.shape[0])

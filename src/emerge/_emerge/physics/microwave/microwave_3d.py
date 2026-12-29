@@ -1903,22 +1903,14 @@ class Microwave3D(GenericPhysics3D):
         ertet = ertet * (1 - 1j * tandtet)
 
         # For boundary modes we need to know the material properties on the surfaces instead of in the tets.
-        er = np.zeros((3, 3, self.mesh.n_tris), dtype=np.complex128)
-        ur = np.zeros((3, 3, self.mesh.n_tris), dtype=np.complex128)
-        cond = np.zeros((self.mesh.n_tris,), dtype=np.complex128)
-
         # We can use tri_to_tet to "ask" which tetrahedra are connected to the boundary triangle
         # and then use that value for our material assignment
         # Modal ports may only be connected to one tetrahedron so we can safely assume that the only
         # Assigned tet index is in array index 0.
 
-        for itri in range(self.mesh.n_tris):
-            itet = self.mesh.tri_to_tet[0, itri]
-            if void[itet] == 1:
-                itet = self.mesh.tri_to_tet[1, itri]
-            er[:, :, itri] = ertet[:, :, itet]
-            ur[:, :, itri] = urtet[:, :, itet]
-            cond[itri] = condtet[0, 0, itet]
+        first, second = self.mesh.tri_to_tet
+        itet = np.where(void[first] == 1, second, first)
+        er, ur, cond = ertet[:, :, itet], urtet[:, :, itet], condtet[0, 0, itet]
         return er, ur, cond, void
 
     def modal_analysis(

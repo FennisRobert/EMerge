@@ -8,3 +8,4 @@ pub mod robinbc;
 pub mod sc;
 pub mod sc_multi;
 pub mod system_pattern;
+pub mod volume_assembly;

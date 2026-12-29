@@ -1,18 +1,19 @@
 //! Kernels that locate COO entries in a fixed CSC pattern and add values into its data array in place.
+use crate::mth::csc_cast::Idx;
 use ndarray::{ArrayView1, ArrayViewMut1};
 use num_complex::Complex64 as c64;
-use numpy::{PyReadonlyArray1, PyReadwriteArray1};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadwriteArray1};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
 const LINEAR_SCAN_THRESHOLD: i64 = 16;
 
 /// Position of row in the sorted slice indices[lo..hi], or -1 if absent.
-pub fn _find_row_in_column(indices: &ArrayView1<i64>, lo: i64, hi: i64, row: i64) -> i64 {
+pub fn _find_row_in_column<I: Idx>(indices: &ArrayView1<I>, lo: i64, hi: i64, row: i64) -> i64 {
     let (mut lo, mut hi) = (lo, hi);
     if hi - lo <= LINEAR_SCAN_THRESHOLD {
         for k in lo..hi {
-            if indices[k as usize] == row {
+            if indices[k as usize].to_usize() as i64 == row {
                 return k;
             }
         }
@@ -20,7 +21,7 @@ pub fn _find_row_in_column(indices: &ArrayView1<i64>, lo: i64, hi: i64, row: i64
     }
     while lo < hi {
         let mid = (lo + hi) >> 1;
-        let val = indices[mid as usize];
+        let val = indices[mid as usize].to_usize() as i64;
         if val == row {
             return mid;
         } else if val < row {
@@ -33,9 +34,9 @@ pub fn _find_row_in_column(indices: &ArrayView1<i64>, lo: i64, hi: i64, row: i64
 }
 
 /// Writes the CSC data index of every (rows[i], cols[i]) into data_indices (-1 if missing).
-pub fn _locate_entries_kernel(
-    indices: &ArrayView1<i64>,
-    indptr: &ArrayView1<i64>,
+pub fn _locate_entries_kernel<I: Idx>(
+    indices: &ArrayView1<I>,
+    indptr: &ArrayView1<I>,
     rows: &ArrayView1<i64>,
     cols: &ArrayView1<i64>,
     data_indices: &mut ArrayViewMut1<i64>,
@@ -45,7 +46,7 @@ pub fn _locate_entries_kernel(
             .into_par_iter()
             .map(|i| {
                 let c = cols[i] as usize;
-                _find_row_in_column(indices, indptr[c], indptr[c + 1], rows[i])
+                _find_row_in_column(indices, indptr[c].to_usize() as i64, indptr[c + 1].to_usize() as i64, rows[i])
             })
             .collect();
         for (d, f) in data_indices.iter_mut().zip(found) {
@@ -90,17 +91,24 @@ pub fn _write_a_plus_alpha_b(out: &mut ArrayViewMut1<c64>, a: &ArrayView1<c64>, 
 
 #[pyfunction]
 #[pyo3(name = "_locate_entries_kernel")]
-fn py_locate_entries_kernel(
-    py: Python<'_>,
-    indices: PyReadonlyArray1<i64>,
-    indptr: PyReadonlyArray1<i64>,
+fn py_locate_entries_kernel<'py>(
+    py: Python<'py>,
+    indices: &Bound<'py, PyAny>,
+    indptr: &Bound<'py, PyAny>,
     rows: PyReadonlyArray1<i64>,
     cols: PyReadonlyArray1<i64>,
     mut data_indices: PyReadwriteArray1<i64>,
-) {
-    let (ind, ip, r, c) = (indices.as_array(), indptr.as_array(), rows.as_array(), cols.as_array());
-    let mut d = data_indices.as_array_mut();
-    py.allow_threads(|| _locate_entries_kernel(&ind, &ip, &r, &c, &mut d));
+) -> PyResult<()> {
+    let (r, c, mut d) = (rows.as_array(), cols.as_array(), data_indices.as_array_mut());
+    macro_rules! run {
+        ($t:ty) => {{
+            let (ind, ip): (PyReadonlyArray1<$t>, PyReadonlyArray1<$t>) = (indices.extract()?, indptr.extract()?);
+            let (ind, ip) = (ind.as_array(), ip.as_array());
+            py.allow_threads(|| _locate_entries_kernel(&ind, &ip, &r, &c, &mut d));
+        }};
+    }
+    if indices.downcast::<PyArray1<i32>>().is_ok() { run!(i32) } else { run!(i64) }
+    Ok(())
 }
 
 #[pyfunction]

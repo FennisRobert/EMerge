@@ -13,7 +13,7 @@ use rayon::prelude::*;
 /// [Written by Claude] Keast rule of a curved element for its distortion |D - I|. The integrands are of a higher degree
 /// than those of straight elements (rule 5) and rational. These limits keep the relative error of the element
 /// matrices below about 1e-4.
-fn curved_rule(distortion: f64) -> usize {
+pub fn curved_rule(distortion: f64) -> usize {
     match distortion {
         d if d < 0.05 => 6,
         d if d < 0.35 => 7,

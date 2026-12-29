@@ -12,7 +12,6 @@ use rayon::prelude::*;
 
 const IVEC: [usize; 3] = [0, 1, 0];
 const JVEC: [usize; 3] = [1, 2, 2];
-const N_THREADS: usize = 20;
 /// Strang rule of curved triangles (flat ones use rule 6).
 const CURVED_RULE: usize = 10;
 
@@ -146,32 +145,14 @@ pub fn ned2_tri_force_scat(
     tri_force_from_u(&coeff, &coords, a, &ux, &uy, dofcodes)
 }
 
-/// Sums per triangle vectors into Bvec using 20 contiguous chunks with private buffers (fixed summation order).
-fn chunked_force_sum<F: Fn(usize) -> (Vec<i64>, Array1<c64>) + Sync>(bvec: &mut ArrayViewMut1<c64>, niter: usize, tri_vec: F) {
-    crate::pool::install(|| {
-        let chunk_size = niter.div_ceil(N_THREADS);
-        let n = bvec.len();
-        let private: Vec<Vec<c64>> = (0..N_THREADS)
-            .into_par_iter()
-            .map(|t| {
-                let mut buf = vec![c64::new(0.0, 0.0); n];
-                let start = t * chunk_size;
-                let end = (start + chunk_size).min(niter);
-                for i in start..end {
-                    let (indices, b) = tri_vec(i);
-                    for (k, &idx) in indices.iter().enumerate() {
-                        buf[idx as usize] += b[k];
-                    }
-                }
-                buf
-            })
-            .collect();
-        for idx in 0..n {
-            for buf in private.iter() {
-                bvec[idx] += buf[idx];
-            }
+/// Adds the vector of every triangle to bvec, in the order of the triangles (so for any number of threads the same).
+fn force_sum<F: Fn(usize) -> (Vec<i64>, Array1<c64>) + Sync>(bvec: &mut ArrayViewMut1<c64>, niter: usize, tri_vec: F) {
+    let parts: Vec<_> = crate::pool::install(|| (0..niter).into_par_iter().map(&tri_vec).collect());
+    for (indices, b) in parts {
+        for (&idx, v) in indices.iter().zip(&b) {
+            bvec[idx as usize] += *v;
         }
-    })
+    }
 }
 
 /// Adds the Robin forcing vectors of all selected triangles into Bvec.
@@ -186,7 +167,7 @@ pub fn compute_force_entries(
     dofcodes: &ArrayView1<i64>,
 ) {
     let codes = dofcodes.to_vec();
-    chunked_force_sum(bvec, surf_triangle_indices.len(), |i| {
+    force_sum(bvec, surf_triangle_indices.len(), |i| {
         let itri = surf_triangle_indices[i] as usize;
         let verts = tri_global_vertices(vertices_global, tris, itri);
         let ulocal = uglobal_all.index_axis(ndarray::Axis(2), i);
@@ -209,7 +190,7 @@ pub fn compute_force_entries_scat(
     dofcodes: &ArrayView1<i64>,
 ) {
     let codes = dofcodes.to_vec();
-    chunked_force_sum(bvec, surf_triangle_indices.len(), |i| {
+    force_sum(bvec, surf_triangle_indices.len(), |i| {
         let itri = surf_triangle_indices[i] as usize;
         let verts = tri_global_vertices(vertices_global, tris, itri);
         let u = uglobal_all.index_axis(ndarray::Axis(2), i);

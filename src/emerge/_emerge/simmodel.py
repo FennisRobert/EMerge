@@ -198,6 +198,7 @@ class Simulation:
         if reset_gmsh:
             gmsh.model.mesh.clear()
         self.mw.reset(_reset_bc=False)
+        self.hc.reset()  # [Written by Claude]
         self.state.reset_mesh()
 
     def _reset_geometry(self) -> None:
@@ -205,6 +206,7 @@ class Simulation:
         gmsh.model.mesh.clear()
         self.state.reset_geostate()
         self.mw.reset(_reset_bc=False)
+        self.hc.reset()  # [Written by Claude]
         self.state.reset_mesh()
 
     def _reset_physics(self) -> None:
@@ -1631,6 +1633,7 @@ class Simulation:
                 break
 
         self.mw.reset(_reset_bc=False)
+        self.hc.reset()  # [Written by Claude]
         if passed < min_refined_passes:
             logger.warning("Adaptive mesh refinement did not converge!")
         if show_mesh:
@@ -1647,6 +1650,7 @@ class Simulation:
             mesh.curved_edges, mesh.curved_displacements = project_midpoints(mesh, 1 / self._geo_scale_factor)
         self.state.set_mesh(mesh)
         self.mw.reset(_reset_bc=False)
+        self.hc.reset()  # [Written by Claude]
         if self.settings.safe_mode:
             self.mesh.diagnose()
         self.state.store_geometry_data()

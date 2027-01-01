@@ -28,6 +28,7 @@ from ...periodic import Periodic
 import numpy as np
 from loguru import logger
 from emr.adaptive_mesh import compute_residuals
+from emr.residual_estimate import compute_missing_energy as _missing_energy
 from emr.robinbc import generate_points_3d
 
 FACE_DPTS = gaus_quad_tri(5)  # the face quadrature rule of emr.adaptive_mesh
@@ -88,6 +89,7 @@ class FaceResidualData:
 
     Attributes:
         active: (n_tets,) False for the tets removed from the system (conductor interiors and voids).
+        er, ur: (3, 3, n_tets) The material tensors of the system, None if they were not given.
         kind: (n_tris,) FACE_SKIP, FACE_JUMP, FACE_SHEET or FACE_BOUNDARY.
         gamma: (n_tris,) The Robin coefficient γ.
         abc2: (2, n_tris) The second order ABC coefficients (c_curl, c_div).
@@ -105,6 +107,8 @@ class FaceResidualData:
         bcs: list[BoundaryCondition],
         pec_dofs: np.ndarray,
         conductor_tets: np.ndarray,
+        er: np.ndarray | None = None,
+        ur: np.ndarray | None = None,
     ):
         """Collects the face conditions of one frequency.
 
@@ -113,11 +117,15 @@ class FaceResidualData:
             bcs (list[BoundaryCondition]): The boundary conditions it was solved with
             pec_dofs (np.ndarray): The DoFs that were set to zero
             conductor_tets (np.ndarray): The tets that were not assembled
+            er (np.ndarray | None, optional): The (3, 3, n_tets) relative permittivity. Defaults to None.
+            ur (np.ndarray | None, optional): The (3, 3, n_tets) relative permeability. Defaults to None.
         """
         mesh, basis = field.mesh, field.basis
         self.mesh = mesh
         self.basis = basis
         self.k0: float = field.k0
+        self.er: np.ndarray | None = er
+        self.ur: np.ndarray | None = ur
 
         self.active: np.ndarray = np.ones(mesh.n_tets, dtype=bool)
         self.active[conductor_tets] = False
@@ -267,3 +275,68 @@ def compute_error_estimate(field: MWField, faces: FaceResidualData) -> tuple[np.
     """
     terms, sizes = compute_residual_terms(field, faces, *field._fields)
     return np.sqrt(np.sum(terms, axis=0)), sizes
+
+
+# [Written by Claude]
+def compute_missing_energy(
+    field: MWField, faces: FaceResidualData, *excitations: int | float
+) -> tuple[np.ndarray, np.ndarray]:
+    """The energy that the next higher functions of the elements would take out of the error of every tetrahedron.
+
+    The residual of Maxwell's equations is tested with functions that the elements do not have: potentials for the
+    charge (electric energy) and vector potentials for the current (magnetic energy), each on all the tetrahedra on
+    which it lives, see emr/src/microwave/residual_estimate.rs. The material tensors enter in full, so the stretched
+    tensors of a perfectly matched layer do not appear as an error.
+
+    Args:
+        field (MWField): The MWField object to analyse
+        faces (FaceResidualData): The conditions on the mesh faces, with the material tensors
+        *excitations (int | float): The S-matrix indices of the excitations. Without one: all of them
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: The electric and the magnetic energy (J), summed over the excitations, as
+        (2, n_tets), and the longest edge of every tet
+    """
+    mesh, basis = field.mesh, field.basis
+    # No function on a face whose tangential field a condition gives or ties: conductors, ports, absorbing and
+    # periodic faces. The faces of the outer wall have a tet on one side only, the kernel leaves them out itself
+    fixed = np.flatnonzero(faces.kind != FaceResidualData.FACE_JUMP)
+    energy, sizes = np.zeros((2, mesh.n_tets)), None
+    for excitation in excitations or field._fields:
+        solution = np.asarray(field._fields[excitation], dtype=np.complex128)
+        if not np.all(np.isfinite(solution)):
+            raise ValueError("Non-finite values in the solution vector")
+        part, sizes = _missing_energy(
+            mesh.nodes, mesh.tets, mesh.tris, mesh.edges, solution, mesh.edge_lengths, mesh.tet_to_edge,
+            mesh.tet_to_tri, basis.tet_to_field, faces.er, faces.ur, faces.active, fixed, field.k0, basis.dofcodes3d,
+        )
+        energy += part
+    return energy, sizes
+
+
+# [Written by Claude]
+def compute_balanced_estimate(field: MWField, faces: FaceResidualData) -> tuple[np.ndarray, np.ndarray]:
+    """The error of every tetrahedron that adaptive mesh refinement goes by.
+
+    The error of an S-parameter is the bilinear form of the error fields of two excitations, in which the electric and
+    the magnetic part have opposite signs. In a standing wave, as in a resonator, only their difference is left: too
+    much capacitance and too little inductance cancel. The larger of the two bounds it, so a refinement takes the
+    larger one first and brings the two together. With w_e, w_m the energies of compute_missing_energy and W their
+    sums over all tets
+
+        η²(K) = (W_e⁸ w_e(K) + W_m⁸ w_m(K)) / max(W_e, W_m)⁸
+
+    The exponent does that without a jump: parts of the same size count the same, and of two that differ by a factor
+    of 1.5 the larger one counts 25 times as much.
+
+    Args:
+        field (MWField): The MWField object to analyse
+        faces (FaceResidualData): The conditions on the mesh faces, with the material tensors
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: The error and the longest edge of every tet, both (n_tets,)
+    """
+    energy, sizes = compute_missing_energy(field, faces)
+    total = energy.sum(axis=1)
+    weights = (total / max(total.max(), np.finfo(float).tiny)) ** 8
+    return np.sqrt(weights @ energy), sizes

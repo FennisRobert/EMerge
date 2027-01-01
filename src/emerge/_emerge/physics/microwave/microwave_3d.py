@@ -3365,7 +3365,7 @@ class Microwave3D(GenericPhysics3D):
         ### Compute S-parameters and return
         self._post_process([job], [mats])
         faces = FaceResidualData(
-            self.data.field[-1], self.bc.boundary_conditions, job._pec_dofs, job._conductor_tets
+            self.data.field[-1], self.bc.boundary_conditions, job._pec_dofs, job._conductor_tets, *mats[:2]
         )
         return self.data, faces
 

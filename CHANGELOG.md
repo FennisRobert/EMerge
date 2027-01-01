@@ -2,6 +2,15 @@
 
 ## Unreleased — changes since 3.1.0
 
+### Changed behaviour
+
+- **Adaptive mesh refinement goes by the energy of the missing functions, for the electric and the magnetic part of the
+  error apart.** Every function of the next order gives the energy that it would take out of the error. The sums of both
+  parts are compared, and the larger one is refined first, because the two cancel in the S-parameters of a resonator.
+  Filters of narrow lines need far fewer tetrahedra: an edge-coupled microstrip filter reaches the same error with 20 to
+  45% of them, a patch antenna with 45 to 60%. Waveguide filters stay as they were. AMR therefore gives different meshes
+  than 3.1.0. FERRET-1 is still there as `compute_error_estimate`.
+
 ### Bug fixes
 
 - **A port could lose its mode between the frequencies of a sweep.** A port face with several materials (microstrip,

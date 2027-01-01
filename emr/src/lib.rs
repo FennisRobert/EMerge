@@ -80,6 +80,7 @@ fn emr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodule(m, "system_pattern", microwave::system_pattern::register)?;
     add_submodule(m, "ams_kernels", microwave::ams_kernels::register)?;
     add_submodule(m, "adaptive_mesh", microwave::adaptive_mesh::register)?;
+    add_submodule(m, "residual_estimate", microwave::residual_estimate::register)?; // [Written by Claude]
     add_submodule(m, "sc", microwave::sc::register)?;
     add_submodule(m, "sc_multi", microwave::sc_multi::register)?; // [Written by Claude]
     add_submodule(m, "heat_grad", heat::grad::register)?;

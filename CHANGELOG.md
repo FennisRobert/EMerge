@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — changes since 3.1.0
+
+### Bug fixes
+
+- **Curved surfaces of thin conductors were flattened again.** The elements inside a conductor only fill its volume,
+  nothing is computed in them, but they still limited the curvature: in a tube wall about as thin as the sagitta of its
+  facets they would fold over. They no longer do, and stay straight themselves where they cannot follow the surface. In a
+  coax line between two PEC walls of 0.2 mm, 26% of the curved edges had lost their curvature and the field read zero at
+  many points next to the outer wall.
+
 ## 3.1.0 — changes since 3.0.10
 
 ### Changed behaviour

@@ -27,6 +27,8 @@ from ...elements.dofsets import DoFSet, ElementSpace
 from ...solveroutine import SolveRoutine, AutomaticRoutine
 from ... import threads as _threads
 from ...system import _called_from_main_function
+from ...bc import Periodic
+from ...curvature import CurvedGeometry
 from ...selection import FaceSelection
 from ...settings import Settings
 from ...simstate import SimState
@@ -36,13 +38,14 @@ from ..material_assignment import MaterialAssignment
 from ..physics_generic import GenericPhysics3D
 
 from .bcs.boundary_condition_set import MWBoundaryConditionSet
-from .bcs.boundary_conditions import PEC, ThinConductor, ScatteredField
+from .bcs.boundary_conditions import PEC, AbsorbingBoundary, LumpedElement, ScatteredField, ThinConductor
 from .bcs.port_bcs import ModalPort, LumpedPort, PortBC, WavePort, UserDefinedPort, FloquetPort, BoundaryConditionError
 from .bcs.port_bcs import _inner_product
 from .bcs.portmode import PortMode
 from .bcs.mode_gauge import GAUGE_QUALITY_WARNING, canonical_mode_factor, port_face_quadrature
 
 from .microwave_data import MWData
+from .adaptive_mesh import FaceResidualData
 from .adaptive_sweep import AdaptiveFrequencySampler
 from .assembly.assembler import Assembler
 from .port_functions import compute_avg_power_flux, compute_port_power_flux, compute_cross_power_flux, compute_modal_power_flux
@@ -880,6 +883,48 @@ class Microwave3D(GenericPhysics3D):
             self.basis.partition_dof([x.tags for x in thin_conductor_bcs])
             self.basis._partitioned = True
 
+        self._initialize_curved_elements()
+
+    # [Written by Claude]
+    def _initialize_curved_elements(self) -> None:
+        """Selects the curved elements: those on curved faces where the field sees the exact shape, i.e. with a
+        boundary condition, another material on the other side or nothing on the other side.
+
+        The faces whose boundary condition is defined on the flat facets stay straight: lumped ports and elements,
+        absorbing boundaries, scattered field excitations and periodic boundaries (Floquet ports included). An edge
+        of such a face stays straight as well, so the elements next to it still fit.
+        """
+        mesh = self.mesh
+        self.basis.curved = None
+        if not self.assembler.settings.higher_order_elements or mesh.curved_edges.size == 0:
+            return
+
+        self._generate_material_assignment()
+        tet1, tet2 = mesh.tri_to_tet
+        outside = tet2 == mesh._MISSING_ID
+        materials = self.mat_assy.tet_to_matid
+        needed = outside | (materials[tet1] != materials[np.where(outside, tet1, tet2)])
+        straight_edges = np.zeros(mesh.n_edges, dtype=bool)
+        for bc in self.bc.boundary_conditions:
+            if isinstance(bc, Periodic):
+                straight_tags = bc.face1.tags + bc.face2.tags
+            elif isinstance(bc, (LumpedPort, LumpedElement, AbsorbingBoundary, ScatteredField, FloquetPort)):
+                straight_tags = bc.tags
+            else:
+                if bc.dim == 2 and len(bc.tags) > 0:
+                    needed[mesh.get_triangles(bc.tags)] = True
+                continue
+            if len(straight_tags) > 0:
+                straight_edges[mesh.tri_to_edge[:, mesh.get_triangles(straight_tags)]] = True
+
+        used = np.zeros(mesh.n_edges, dtype=bool)
+        used[mesh.tri_to_edge[:, needed]] = True
+        keep = (used & ~straight_edges)[mesh.curved_edges]
+        if not np.any(keep):
+            return
+        self.basis.curved = CurvedGeometry(mesh, mesh.curved_edges[keep], mesh.curved_displacements[:, keep])
+        logger.info(f"Using {self.basis.curved.tets.size:,} curved elements (of {mesh.n_tets:,}).")
+
     def _check_meshed(self) -> None:
         """Checks if a mesh is generated"""
         if not self.mesh.defined:
@@ -1370,6 +1415,7 @@ class Microwave3D(GenericPhysics3D):
             freq (float): The frequency at which the modes are needed
         """
         k0 = 2 * np.pi * freq / 299792458
+        new = not port._tracks or k0 not in port.available_modes
         if not port._tracks:
             self._select_port_modes(port, freq)
         if k0 not in port.available_modes:
@@ -1384,6 +1430,11 @@ class Microwave3D(GenericPhysics3D):
                         self._track_port_step(port, f)
         if not isinstance(port, WavePort):
             self._check_modal_port_count(port, freq)
+        if new:
+            for i, mode in enumerate(port.get_modes(k0)):
+                Z0 = f", Z0 = {mode.Z0:.1f} Ω" if mode.modetype == "TEM" else ""
+                logger.info(f"Port {port.port_number} at {freq / 1e9:.4g} GHz uses mode {i + 1}: {mode.modetype}, "
+                            f"β = {complex(port.get_beta(k0, i + 1)):.2f} rad/m{Z0}")
 
     # [Written by Claude]
     def _select_port_modes(self, port: ModalPort, freq: float) -> None:
@@ -1599,7 +1650,7 @@ class Microwave3D(GenericPhysics3D):
         self, port: ModalPort, nlf, field: np.ndarray, normal: np.ndarray
     ) -> tuple[np.ndarray, float]:
         """The mode coefficients in the canonical gauge (bcs/mode_gauge.py) and the gauge quality."""
-        quad = port_face_quadrature(self.mesh.nodes, self.mesh.tris[:, self.mesh.get_triangles(port.tags)], normal)
+        quad = port_face_quadrature(*self.basis.face_geometry(self.mesh.get_triangles(port.tags)), normal)
         factor, quality = canonical_mode_factor(nlf.interpolate_Ef(field)(*quad.points), quad)
         return field * factor, quality
 
@@ -2017,22 +2068,14 @@ class Microwave3D(GenericPhysics3D):
         ertet = ertet * (1 - 1j * tandtet)
 
         # For boundary modes we need to know the material properties on the surfaces instead of in the tets.
-        er = np.zeros((3, 3, self.mesh.n_tris), dtype=np.complex128)
-        ur = np.zeros((3, 3, self.mesh.n_tris), dtype=np.complex128)
-        cond = np.zeros((self.mesh.n_tris,), dtype=np.complex128)
-
         # We can use tri_to_tet to "ask" which tetrahedra are connected to the boundary triangle
         # and then use that value for our material assignment
         # Modal ports may only be connected to one tetrahedron so we can safely assume that the only
         # Assigned tet index is in array index 0.
 
-        for itri in range(self.mesh.n_tris):
-            itet = self.mesh.tri_to_tet[0, itri]
-            if void[itet] == 1:
-                itet = self.mesh.tri_to_tet[1, itri]
-            er[:, :, itri] = ertet[:, :, itet]
-            ur[:, :, itri] = urtet[:, :, itet]
-            cond[itri] = condtet[0, 0, itet]
+        first, second = self.mesh.tri_to_tet
+        itet = np.where(void[first] == 1, second, first)
+        er, ur, cond = ertet[:, :, itet], urtet[:, :, itet], condtet[0, 0, itet]
         return er, ur, cond, void
 
     def modal_analysis(
@@ -2223,6 +2266,11 @@ class Microwave3D(GenericPhysics3D):
         # [Written by Claude] A repeated analysis at the same frequency replaces the modes found before.
         port._discard_modes_at(k0)
 
+        # [Written by Claude] A tracking step or a WavePort asks for more modes than the port has. The port picks its
+        # modes from these candidates afterwards, so what is logged here is only of interest for debugging.
+        user_level = "INFO" if neff2_shifts is None else "DEBUG"
+        n_evanescent = 0
+
         # For each found mode
         for i in range(nmodes_found):
             # The E-field must
@@ -2237,6 +2285,13 @@ class Microwave3D(GenericPhysics3D):
             if np.imag(beta) > 0:
                 beta = np.conj(beta)
             # beta = min(k0 * np.sqrt(ermax * urmax), beta_base)
+
+            # [Written by Claude] A ModalPort only holds propagating modes. In a lossy port face an evanescent mode has
+            # a small Re(β), and so a tiny power of either sign: normalized to 1 W it had an impedance of many kΩ.
+            if not isinstance(port, WavePort) and np.real(beta**2) <= 0:
+                n_evanescent += 1
+                continue
+            logger.debug(f"Candidate mode {i + 1}/{nmodes_found}: β = {beta:.3f} rad/m")
 
             # The eigenproblem is solved for e_t = beta E_t and e_z = -j E_z (fields ~ exp(-j beta z)),
             # so E_t = e_t / beta and E_z = j e_z.
@@ -2461,7 +2516,7 @@ class Microwave3D(GenericPhysics3D):
                 elif impedance_type == "VI":
                     mode.Z0 = np.abs(voltage) / np.abs(current)
 
-                logger.info(f"Port Z0 = {mode.Z0:.1f} Ω ({impedance_type})")
+                logger.log(user_level, f"Candidate mode {i + 1}: Z0 = {mode.Z0:.1f} Ω ({impedance_type})")
 
         # [Written by Claude] In the order of the port; a user's analysis (no shifts) also by the alignment vectors
         self._align_degenerate_modes(port, k0)
@@ -2483,7 +2538,9 @@ class Microwave3D(GenericPhysics3D):
         found = len(port.available_modes.get(k0, []))
         if found == 0 and not isinstance(port, WavePort):
             logger.warning(f"Port {port.port_number}: no propagating mode at {freq / 1e9:.4g} GHz.")
-        logger.info(f"Port {port.port_number}: Modal analysis defined {found} port modes.")
+        if n_evanescent:
+            logger.debug(f"Port {port.port_number}: ignored {n_evanescent} evanescent mode(s), not used by a ModalPort.")
+        logger.log(user_level, f"Port {port.port_number}: modal analysis found {found} candidate mode(s).")
 
         T2 = time.time()
         logger.info(f"Elapsed time = {(T2 - T0):.2f} seconds.")
@@ -3168,7 +3225,7 @@ class Microwave3D(GenericPhysics3D):
 
     def _run_adaptive_mesh(
         self, iteration: int, frequency: float, automatic_modal_analysis: bool = True, nthreads: int | None = None
-    ) -> tuple[MWData, list[int]]:
+    ) -> tuple[MWData, FaceResidualData]:
         """Executes a frequency domain study
 
         The study is distributed over "n_workers" workers.
@@ -3189,7 +3246,7 @@ class Microwave3D(GenericPhysics3D):
             SimulationError: An error associated witha a problem during the simulation.
 
         Returns:
-            MWSimData: The dataset.
+            tuple[MWData, FaceResidualData]: The dataset and the face conditions for the error estimate.
 
         Note: this intentionally never sets self._completed. That flag means
         "a simulation actually finished" and gates whether saved files may be
@@ -3273,7 +3330,10 @@ class Microwave3D(GenericPhysics3D):
         self.solveroutine.reset()
         ### Compute S-parameters and return
         self._post_process([job], [mats])
-        return self.data, job._pec_tris
+        faces = FaceResidualData(
+            self.data.field[-1], self.bc.boundary_conditions, job._pec_dofs, job._conductor_tets
+        )
+        return self.data, faces
 
     def eigenmode(
         self,
@@ -3423,7 +3483,7 @@ class Microwave3D(GenericPhysics3D):
 
             tris = self.mesh.get_triangles(active_port.tags)
             power = compute_port_power_flux(
-                self.mesh.nodes, self.mesh.tris[:, tris], portfE, portfH, inward_normal
+                *self.basis.face_geometry(tris), portfE, portfH, inward_normal
             )
 
             p_constants[smat_index] = 1 / (abs(power)) ** 0.5
@@ -3584,12 +3644,13 @@ class Microwave3D(GenericPhysics3D):
                         )
                     fieldf = port_fields[id(passive_port)]
                     tris = mesh.get_triangles(passive_port.tags)
-                    tri_vertices = mesh.tris[:, tris]
+                    face_nodes, tri_vertices = self.basis.face_geometry(tris)
                     EdotF_pas, EdotE_pas = self._compute_s_data(
                         passive_port,
                         mode_nr_i,
                         active,
                         fieldf,
+                        face_nodes,
                         tri_vertices,
                         k0,
                         ertri[:, :, tris],
@@ -3728,6 +3789,7 @@ class Microwave3D(GenericPhysics3D):
         mode_nr: int,
         active: bool,
         fieldfunction: Callable,
+        nodes: np.ndarray,
         tri_vertices: np.ndarray,
         k0: float,
         erp: np.ndarray,
@@ -3739,6 +3801,7 @@ class Microwave3D(GenericPhysics3D):
         Args:
             bc (PortBC): The port boundary condition
             fieldfunction (Callable): The field function that interpolates the solution field.
+            nodes (np.ndarray): The nodes of the triangles
             tri_vertices (np.ndarray): The triangle vertex indices of the port face
             k₀ (float): The simulation phase constant
             erp (np.ndarray): The εᵣ of the port face triangles
@@ -3753,7 +3816,7 @@ class Microwave3D(GenericPhysics3D):
 
         if not bc.v_integration:
             # [Written by Claude] ports with their own mode projection (WavePort, FloquetPort)
-            projection = bc.sparam_projection(self.mesh.nodes, tri_vertices, mode_nr, active, k0, fieldfunction)
+            projection = bc.sparam_projection(nodes, tri_vertices, mode_nr, active, k0, fieldfunction)
             if projection is not None:
                 return projection
 
@@ -3794,7 +3857,7 @@ class Microwave3D(GenericPhysics3D):
             const = np.ones_like(erp[0, 0, :].squeeze(), dtype=np.complex128)
 
             field_p = sparam_field_power(
-                self.mesh.nodes,
+                nodes,
                 tri_vertices,
                 bc,
                 mode_nr,
@@ -3805,7 +3868,7 @@ class Microwave3D(GenericPhysics3D):
                 5,
             )
             mode_p = sparam_mode_power(
-                self.mesh.nodes, tri_vertices, bc, mode_nr, k0, const, 7
+                nodes, tri_vertices, bc, mode_nr, k0, const, 7
             )
 
             return field_p, mode_p

@@ -33,14 +33,14 @@ Nmodes = 5
 
 # --- Create simulation ---------------------------------------------------
 model = em.Simulation("DielectricResonatorFilter")
-model.check_version("3.0.10")  # Checks version compatibility.
+model.check_version("3.1.0")  # Checks version compatibility.
 
 # --- Build geometry ------------------------------------------------------
 # Metal enclosure box (PEC by default)
 box = em.geo.Box(W, W, S, position=(-W / 2, -W / 2, 0))
 # Support cylinder centered on enclosure floor
 support = (
-    em.geo.Cylinder(radius=Dsup / 2, height=Lsup, cs=em.GCS, Nsections=20)
+    em.geo.Cylinder(radius=Dsup / 2, height=Lsup, cs=em.GCS)
     .set_material(mat_support)
     .prio_up()
 )
@@ -48,7 +48,7 @@ support = (
 # DDR cylinder placed atop support
 resonator = (
     em.geo.Cylinder(
-        radius=Dres / 2, height=Lres, cs=em.GCS.displace(0, 0, Lsup), Nsections=32
+        radius=Dres / 2, height=Lres, cs=em.GCS.displace(0, 0, Lsup)
     )
     .set_material(mat_resonator)
     .prio_up()

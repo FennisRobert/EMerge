@@ -22,7 +22,7 @@ For ARM MacOS users it is reccommended to install the Accelerate solver using:
 """
 
 model = em.Simulation("Vivaldi")
-model.check_version("3.0.10")
+model.check_version("3.1.0")
 
 mm = 0.001  # Millimeter
 g = 0.3 * mm  # Narrow exponential taper slot gap size
@@ -118,7 +118,7 @@ slots = em.geo.subtract(slots, exp_taper_dialated)
 disc = em.geo.Disc((-Radius / 2 + 1 * mm, 0, -th * mm), Radius / 2, (0, 0, 1))
 
 # Our PCB is actually quite simple, it only contains the bottom Ground plane and upper feed trace.
-pcbl = em.geo.PCBNew(th, mm, material=em.lib.DIEL_FR4)
+pcbl = em.geo.PCB(th, mm, material=em.lib.DIEL_FR4)
 # We compute the trace width for 50 ohms.
 w0 = pcbl.calc.z0(50)
 # Next we start a new trace at xy=(2mm, -10mm), we store this as our input port and move 10.5mm forwards just beyond where the taper slot is.

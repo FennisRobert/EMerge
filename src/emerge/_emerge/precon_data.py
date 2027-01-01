@@ -166,10 +166,11 @@ def _cut_along_sheets(field, edges, tris, nodes, dof_entity, dof_kind):
 
     # Edges and faces touching an interior sheet vertex on the copied side move to the copied vertex.
     # Around every such vertex the sheet cuts its tets into two face-connected halves; the half that
-    # holds a tet with copied DoFs is the copied side.
+    # holds a tet with copied DoFs on an edge at that vertex is the copied side. Copied DoFs elsewhere in the tet
+    # do not count: they can belong to another sheet one element away.
     n_orig = field.n_field - nedof * split_e.size - nfdof * split_t.size
     tet_to_field = np.asarray(field.tet_to_field)
-    copied_tet = np.any(tet_to_field >= n_orig, axis=0)
+    copied_edge = tet_to_field[:6, :] >= n_orig  # per local edge of every tet
     tets = np.asarray(mesh.tets)
     t2e, t2t = np.asarray(mesh.tet_to_edge), np.asarray(mesh.tet_to_tri)
     sheet = np.zeros(nf, dtype=bool)
@@ -213,7 +214,9 @@ def _cut_along_sheets(field, edges, tris, nodes, dof_entity, dof_kind):
                         parent[ra] = rb
                 else:
                     face_owner[itri] = t
-        copied_roots = {find(int(t)) for t in ring.tolist() if copied_tet[t]}
+        at_v = np.any(edges[:, t2e[:, ring]] == v, axis=0)  # (6, ring) the local edges that contain v
+        copied_tets = ring[np.any(copied_edge[:, ring] & at_v, axis=0)]
+        copied_roots = {find(int(t)) for t in copied_tets}
         if not copied_roots:
             continue
         if len({find(int(t)) for t in ring.tolist()} - copied_roots) == 0:

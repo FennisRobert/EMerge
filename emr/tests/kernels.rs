@@ -153,3 +153,29 @@ fn quadrature_rules_are_normalised() {
         assert!((r.row(0).sum() - 1.0).abs() < 1e-12, "keast({p})");
     }
 }
+
+// [Written by Claude]
+#[test]
+fn surface_second_derivatives_of_a_quadratic_field() {
+    use emr::microwave::adaptive_mesh::surface_second_derivatives;
+    // E = (x y, x² + 3 y², x z) on a triangle in the plane z = 0.4: E_t = (x y, x² + 3 y²),
+    // div E_t = 7 y and curl E_t = x, so grad div = (0, 7, 0) and curl curl = (0, -1, 0)
+    let tv = [[0.1, 0.2, 0.4], [1.3, 0.1, 0.4], [0.4, 0.9, 0.4]];
+    let mid = |a: usize, b: usize| [0, 1, 2].map(|k| 0.5 * (tv[a][k] + tv[b][k]));
+    let pts = [tv[0], tv[1], tv[2], mid(0, 1), mid(1, 2), mid(0, 2)];
+    let e = Array2::from_shape_fn((3, 6), |(k, p)| {
+        let [x, y, z] = pts[p];
+        c64::new(1.0, 0.5) * [x * y, x * x + 3.0 * y * y, x * z][k]
+    });
+    for order in [[0, 1, 2], [1, 0, 2]] {
+        // the result does not depend on the orientation of the triangle
+        let t = order.map(|v| tv[v]);
+        let q = if order[0] == 0 { [0, 1, 2, 3, 4, 5] } else { [1, 0, 2, 3, 5, 4] };
+        let ep = [0, 1, 2].map(|k| q.map(|p| e[[k, p]]));
+        let (cc, gd) = surface_second_derivatives(&t, &ep);
+        for k in 0..3 {
+            assert!((cc[k] - c64::new(1.0, 0.5) * [0.0, -1.0, 0.0][k]).norm() < 1e-12);
+            assert!((gd[k] - c64::new(1.0, 0.5) * [0.0, 7.0, 0.0][k]).norm() < 1e-12);
+        }
+    }
+}

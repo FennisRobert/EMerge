@@ -44,6 +44,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ....curvature import tri6_quadrature
 from ....mth.optimized import gaus_quad_tri
 from emr.mth import generate_int_data_tri
 
@@ -87,13 +88,17 @@ def port_face_quadrature(nodes: np.ndarray, tris: np.ndarray, normal: np.ndarray
 
     Args:
         nodes: (3, Nnodes) mesh nodes.
-        tris: (3, Ntris) node indices of the port face triangles.
+        tris: (3, Ntris) node indices of the port face triangles, (6, Ntris) for a curved face.
         normal: (3,) normal of the port face (sign irrelevant).
         order: Gauss quadrature order on the triangles.
     """
-    x, y, z, w, a, _ = generate_int_data_tri(nodes, tris, gaus_quad_tri(order))
-    points = np.vstack([x, y, z])
-    weights = w * a
+    if tris.shape[0] == 6:
+        points, weights, _ = tri6_quadrature(nodes, tris, gaus_quad_tri(min(order + 3, 10)))
+        points, weights = points.reshape(3, -1), weights.ravel()
+    else:
+        x, y, z, w, a, _ = generate_int_data_tri(nodes, tris, gaus_quad_tri(order))
+        points = np.vstack([x, y, z])
+        weights = w * a
     area = float(np.sum(weights))
     center = points @ weights / area
     n = np.asarray(normal, dtype=float)

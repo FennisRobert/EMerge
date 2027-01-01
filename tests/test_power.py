@@ -95,7 +95,7 @@ def _signed_port_powers(sim) -> dict:
 
         tris = sim.mesh.get_triangles(port.tags)
         powers[index] = compute_port_power_flux(
-            sim.mesh.nodes, sim.mesh.tris[:, tris], fE, fH, sim.mesh.inward_normal(port.tags)
+            *sim.mw.basis.face_geometry(tris), fE, fH, sim.mesh.inward_normal(port.tags)
         )
     return powers
 

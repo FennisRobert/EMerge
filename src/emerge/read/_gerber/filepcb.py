@@ -59,7 +59,7 @@ class FileBasedPCB(PCBNew):
         Returns:
             GeoSurface | GeoVolume: The generated surface (or volume when thick_traces=True).
         """
-        z = self.z(layer)*self.unit
+        z = self._copper_bottom(layer)
         if curved:
             gerber = CurvedGerberLayer(filename, res_mm, cs=self.cs)
             surf = gerber.flatten(z)

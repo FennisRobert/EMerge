@@ -26,6 +26,7 @@ from .physics.microwave.microwave_3d import Microwave3D
 from .physics.heatconduction.heatconduction_3d import HeatConduction3D
 from .physics.magnetostatic.magnetostatic_3d import Magnetostatic3D  # [Written by Claude]
 from .mesh3d import Mesh3D
+from .curvature import gmsh_midpoints, project_midpoints
 from .mesher import Mesher, MeshError
 from .dataset import SimulationDataset
 from .plot.pyvista import PVDisplay
@@ -1239,10 +1240,11 @@ class Simulation:
             raise
 
         self._check_mesh_consistency()
+        midpoints = gmsh_midpoints() if self.settings.higher_order_elements else None
         self._apply_size_scaling()
         
         
-        self.mesh._pre_update(self.mesher._get_periodic_bcs(), 1/self._geo_scale_factor)
+        self.mesh._pre_update(self.mesher._get_periodic_bcs(), 1/self._geo_scale_factor, midpoints)
         if self.settings.safe_mode:
             self.mesh.diagnose()
 
@@ -1545,9 +1547,10 @@ class Simulation:
         for step in range(1, max_steps + 1):
             self.data.sim.new(iter_step=step)
 
-            fields, Smats = [], []
+            fields, face_data, Smats = [], [], []
             for sf in sim_freqs:
-                data, solve_ids = self.mw._run_adaptive_mesh(step, sf, nthreads=nthreads)
+                data, faces = self.mw._run_adaptive_mesh(step, sf, nthreads=nthreads)
+                face_data.append(faces)
                 fields.append(data.field[-1])
                 Smats.append(data.scalar[-1].Sp)
             S_matrices.append(Smats)
@@ -1588,7 +1591,7 @@ class Simulation:
             t_est = time.perf_counter()
             errors = np.empty((self.mesh.n_tets, NF), dtype=np.float64)
             for i in range(NF):
-                errors[:, i], _ = fields[i]._solution_quality(solve_ids)
+                errors[:, i], _ = fields[i]._solution_quality(face_data[i])
             error_current = np.max(errors, axis=1)
             logger.info(f"Pass {step}: error estimate done in {time.perf_counter() - t_est:.2f} s")
 
@@ -1656,6 +1659,8 @@ class Simulation:
     # [Written by Claude]
     def _install_refined_mesh(self, mesh: Mesh3D) -> None:
         """Replace the simulation mesh by a locally refined one and reset mesh-dependent state."""
+        if self.settings.higher_order_elements:
+            mesh.curved_edges, mesh.curved_displacements = project_midpoints(mesh, 1 / self._geo_scale_factor)
         self.state.set_mesh(mesh)
         self.mw.reset(_reset_bc=False)
         self.ms.reset()  # [Written by Claude]

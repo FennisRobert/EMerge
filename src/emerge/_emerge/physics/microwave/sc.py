@@ -24,6 +24,15 @@ from emr.sc import stratton_chu_ff, stratton_chu_nf
 
 def _weighted_normals(mesh: SurfaceMesh) -> np.ndarray:
     """The area weighted normal (3, N_edges) of each edge center: a third of the area of each adjacent triangle."""
+    if mesh.edge_normals is not None:
+        # [Written by Claude] A surface with curved triangles
+        weighted_normals = np.zeros((3, mesh.n_edges))
+        for i in range(3):
+            weighted_normals[i] = np.bincount(
+                mesh.tri_to_edge.ravel(), mesh.edge_normals[i].ravel(), minlength=mesh.n_edges
+            )
+        return weighted_normals
+
     areas = mesh.areas
     edge_nodes = mesh.edge_centers
 

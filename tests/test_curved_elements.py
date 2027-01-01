@@ -95,6 +95,46 @@ def test_coax_conductor_loss():
     np.testing.assert_allclose(-np.log(abs(S21)), alpha * LENGTH, rtol=1e-2)
 
 
+def test_thin_conductor_walls():
+    # Both conductors of the line are PEC walls about as thin as the sagitta of their facets. The elements inside them
+    # cannot follow the surface, they must not flatten it: nothing is computed in them.
+    wall = 0.2 * mm
+    with em.Simulation("walls", loglevel="ERROR") as sim:
+        inner = em.geo.CoaxCylinder(RI, RI - wall, LENGTH).set_material(em.lib.PEC)
+        outer = em.geo.CoaxCylinder(RO + wall, RO, LENGTH).set_material(em.lib.PEC)
+        coax = em.geo.CoaxCylinder(RO, RI, LENGTH)
+        sim.commit_geometry()
+        sim.mw.set_frequency(18e9)
+        sim.mw.set_resolution(0.33)
+        for body in (inner, outer, coax):
+            sim.mesher.set_domain_size(body, 1.2 * mm)
+        sim.generate_mesh()
+        sim.mw.bc.WavePort(coax.front, 1, modetype="TEM")
+        sim.mw.bc.WavePort(coax.back, 2, modetype="TEM")
+        data = sim.mw.run_sweep()
+        S11, S21 = _s(data)
+        assert abs(S11) < 10 ** (-50 / 20)
+        assert _phase_error(S21) < 0.25
+
+        curved, mesh = sim.mw.basis.curved, sim.mesh
+        kept = np.linalg.norm(curved.edge_displacements, axis=0)
+        full = np.linalg.norm(mesh.curved_displacements[:, np.isin(mesh.curved_edges, curved.edges)], axis=0)
+        assert np.mean(kept > 0.99 * full) > 0.99
+        assert curved.folded.size > 0
+
+        # The field right next to the walls, also where a straight element of the wall covers the air
+        phi = np.linspace(0, 2 * np.pi, 60, endpoint=False)
+        for r in (1.005 * RI, 0.998 * RO):
+            x, y = r * np.cos(phi), r * np.sin(phi)
+            E = np.linalg.norm(np.array(data.field[0].interpolate(x, y, np.full(60, 7 * mm)).E), axis=0)
+            np.testing.assert_allclose(E * r / np.median(E * r), 1.0, atol=0.25)
+        # and nothing inside of them
+        for r in (RI - wall / 2, RO + wall / 2):
+            x, y = r * np.cos(phi), r * np.sin(phi)
+            inside = np.linalg.norm(np.array(data.field[0].interpolate(x, y, np.full(60, 7 * mm)).E), axis=0)
+            assert inside.max() < 1e-9 * E.max()
+
+
 def test_scaled_model():
     # The curvature follows the size scaling of the model
     sim, _ = _coax(True, scale=1000.0)

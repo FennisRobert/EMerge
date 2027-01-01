@@ -279,13 +279,15 @@ def tri6_locate(nodes: np.ndarray, tris: np.ndarray, xy: np.ndarray) -> tuple[np
 class CurvedGeometry(Saveable):
     """The curved elements of a mesh: only the tetrahedra with at least one displaced edge are stored."""
 
-    def __init__(self, mesh: Mesh3D, edges: np.ndarray, displacements: np.ndarray):
+    def __init__(self, mesh: Mesh3D, edges: np.ndarray, displacements: np.ndarray, unused: np.ndarray | None = None):
         """Selects the tetrahedra next to the curved edges and flattens those that would be too distorted.
 
         Args:
             mesh (Mesh3D): The mesh
             edges (np.ndarray): The sorted indices (n,) of the curved edges
             displacements (np.ndarray): Their displacements (3, n)
+            unused (np.ndarray | None, optional): The tetrahedra that are not part of the system, those inside
+                conductors and voids. They do not limit the curvature. Defaults to None.
         """
         self.mesh: Mesh3D = mesh
         lookup = np.zeros((mesh.n_edges, 3))
@@ -294,7 +296,9 @@ class CurvedGeometry(Saveable):
         curved[edges] = True
         # Sorted, so that an element is found with a binary search
         self.tets: np.ndarray = np.flatnonzero(np.any(curved[mesh.tet_to_edge], axis=0))
-        self._limit_distortion(lookup)
+        # The elements inside conductors that cannot follow the surface, they stay straight
+        self.folded: np.ndarray = np.zeros(0, dtype=np.int64)
+        self._limit_distortion(lookup, np.zeros(0, dtype=np.int64) if unused is None else unused)
         # The displacements (n_curved_tets, 6, 3) in the order of Mesh3D.tet_to_edge, and those of the edges
         self.displacements: np.ndarray = lookup[mesh.tet_to_edge[:, self.tets].T]
         self.edges: np.ndarray = np.flatnonzero(np.any(lookup != 0, axis=1))
@@ -322,20 +326,32 @@ class CurvedGeometry(Saveable):
         grad_phi = 4 * (lam[i][:, None] * gradients[j] + lam[j][:, None] * gradients[i])  # (6, 3, n)
         return np.eye(3) + np.einsum("nei,ejn->nij", d, grad_phi)
 
-    def _limit_distortion(self, lookup: np.ndarray) -> None:
-        """Scales the displacements down (in place) around elements that would be inverted or too distorted."""
+    def _limit_distortion(self, lookup: np.ndarray, unused: np.ndarray) -> None:
+        """Scales the displacements down (in place) around elements that would be inverted or too distorted.
+
+        The elements in ``unused`` only fill the inside of a conductor. In a wall that is thinner than the sagitta of
+        its edges they fold over, while the elements on both sides of it are fine. So they do not flatten the surface:
+        they stay straight themselves, and nothing is computed in them.
+        """
         if self.tets.size == 0:
             return
         mesh = self.mesh
         gradients = self._gradients(self.tets)
         points = np.vstack([np.eye(4), (np.eye(4)[_TET_EDGES[0]] + np.eye(4)[_TET_EDGES[1]]) / 2, np.full((1, 4), 0.25)])
+
+        def distorted(ids: np.ndarray) -> np.ndarray:
+            if ids.size == 0:
+                return ids
+            d = lookup[mesh.tet_to_edge[:, self.tets[ids]].T]
+            g = gradients[:, :, ids]
+            det = np.min([np.linalg.det(self._jacobian(g, d, np.tile(p[:, None], ids.size))) for p in points], axis=0)
+            return ids[det < _MIN_JACOBIAN]
+
         limited: set[int] = set()
-        active = np.arange(self.tets.shape[0])
+        used = ~np.isin(self.tets, unused)
+        active = np.flatnonzero(used)
         for step in range(7):
-            d = lookup[mesh.tet_to_edge[:, self.tets[active]].T]
-            g = gradients[:, :, active]
-            det = np.min([np.linalg.det(self._jacobian(g, d, np.tile(p[:, None], active.size))) for p in points], axis=0)
-            bad = np.unique(mesh.tet_to_edge[:, self.tets[active[det < _MIN_JACOBIAN]]])
+            bad = np.unique(mesh.tet_to_edge[:, self.tets[distorted(active)]])
             if bad.size == 0:
                 break
             limited.update(bad[np.any(lookup[bad] != 0, axis=1)].tolist())
@@ -343,9 +359,12 @@ class CurvedGeometry(Saveable):
             # Only the elements around a changed edge have to be checked again
             changed = np.zeros(mesh.n_edges, dtype=bool)
             changed[bad] = True
-            active = np.flatnonzero(np.any(changed[mesh.tet_to_edge[:, self.tets]], axis=0))
+            active = np.flatnonzero(used & np.any(changed[mesh.tet_to_edge[:, self.tets]], axis=0))
         if limited:
             logger.debug(f"The curvature of {len(limited)} mesh edges was reduced to keep the elements valid.")
+        folded = distorted(np.flatnonzero(~used))
+        self.folded = self.tets[folded]
+        self.tets = np.delete(self.tets, folded)
 
     def tri_displacements(self, tri_ids: np.ndarray) -> np.ndarray | None:
         """The displacements (n, 3, 3) of the edges (rows) of triangles, or None if all of them are flat."""
@@ -376,40 +395,53 @@ class CurvedGeometry(Saveable):
         tets = np.array(tets)
         if self.tets.size == 0:
             return tets
-        start = tets.copy()
-        outside = np.flatnonzero(tets < 0)
+        folded = np.zeros(mesh.n_tets + 1, dtype=bool)  # one more for the index -1
+        folded[self.folded] = True
+        found = np.zeros(tets.shape[0], dtype=bool)
+
+        def walk(points: np.ndarray, start: np.ndarray) -> None:
+            """Goes from the curved elements start through the mesh to those that contain the points."""
+            pos = np.minimum(np.searchsorted(self.tets, start), self.tets.size - 1)
+            curved = self.tets[pos] == start
+            active, current = points[curved], start[curved]
+            for _ in range(10):
+                if active.size == 0:
+                    break
+                y, mapped, _ = self.to_straight(xyz[:, active], current)
+                lam = np.einsum("kjn,jn->kn", self._gradients(current), y - mesh.nodes[:, mesh.tets[0, current]])
+                lam[0] += 1.0
+                worst = np.argmin(lam, axis=0)
+                inside = lam[worst, np.arange(active.size)] > -1e-6
+                # The mapping can end anywhere for a point outside of the element: check that it is this point
+                d = self.displacements[np.searchsorted(self.tets, current[mapped])]
+                i, j = _TET_EDGES
+                back = y[:, mapped] + np.einsum("en,nei->in", 4 * lam[i][:, mapped] * lam[j][:, mapped], d)
+                error = np.linalg.norm(back - xyz[:, active[mapped]], axis=0)
+                inside[mapped] &= error <= 1e-4 * np.linalg.norm(d, axis=2).max(axis=1)
+                tets[active[inside]] = current[inside]
+                found[active[inside]] = True
+                # The others continue in the tetrahedron on the other side of the face they are beyond
+                face = mesh.tri_to_tet[:, mesh.tet_to_tri[_OPPOSITE_FACE[worst], current]]
+                neighbour = np.maximum(np.where(face[0] == current, face[1], face[0]), -1)
+                # Behind the surface of a thin wall: the point is in the conductor
+                behind = ~inside & folded[neighbour]
+                tets[active[behind]] = neighbour[behind]
+                go_on = ~inside & (neighbour >= 0) & ~behind
+                active, current = active[go_on], neighbour[go_on]
+
+        walk(np.arange(tets.shape[0]), tets.copy())
+        # Points between the chord and the arc, outside of the straight mesh or in a wall whose elements stay straight:
+        # begin at the closest curved edges
+        outside = np.flatnonzero(~found & ((tets < 0) | folded[tets]))
         if outside.size > 0:
-            # Points between the chord and the arc: begin at the closest curved edge
-            edge_tet = np.zeros(mesh.n_edges, dtype=np.int64)
+            edge_tet = np.full(mesh.n_edges, -1, dtype=np.int64)
             edge_tet[mesh.tet_to_edge[:, self.tets]] = self.tets
             tree = cKDTree((mesh.edge_centers[:, self.edges] + self.edge_displacements).T)
-            distance, closest = tree.query(xyz[:, outside].T)
-            edges = self.edges[closest]
-            near = distance < mesh.edge_lengths[edges]
-            start[outside[near]] = edge_tet[edges[near]]
-        pos = np.minimum(np.searchsorted(self.tets, start), self.tets.size - 1)
-        active = np.flatnonzero(self.tets[pos] == start)
-        current = start[active]
-        for _ in range(10):
-            if active.size == 0:
-                break
-            y, mapped, _ = self.to_straight(xyz[:, active], current)
-            lam = np.einsum("kjn,jn->kn", self._gradients(current), y - mesh.nodes[:, mesh.tets[0, current]])
-            lam[0] += 1.0
-            worst = np.argmin(lam, axis=0)
-            inside = lam[worst, np.arange(active.size)] > -1e-6
-            # The mapping can end anywhere for a point outside of the element: check that it is this point
-            d = self.displacements[np.searchsorted(self.tets, current[mapped])]
-            i, j = _TET_EDGES
-            back = y[:, mapped] + np.einsum("en,nei->in", 4 * lam[i][:, mapped] * lam[j][:, mapped], d)
-            error = np.linalg.norm(back - xyz[:, active[mapped]], axis=0)
-            inside[mapped] &= error <= 1e-4 * np.linalg.norm(d, axis=2).max(axis=1)
-            tets[active[inside]] = current[inside]
-            # The others continue in the tetrahedron on the other side of the face they are beyond
-            face = mesh.tri_to_tet[:, mesh.tet_to_tri[_OPPOSITE_FACE[worst], current]]
-            neighbour = np.where(face[0] == current, face[1], face[0])
-            go_on = ~inside & (neighbour >= 0)
-            active, current = active[go_on], neighbour[go_on]
+            distance, closest = tree.query(xyz[:, outside].T, k=np.arange(1, min(4, self.edges.size) + 1))
+            for column in range(closest.shape[1]):
+                edges = self.edges[closest[:, column]]
+                near = (distance[:, column] < mesh.edge_lengths[edges]) & ~found[outside]
+                walk(outside[near], edge_tet[edges[near]])
         return tets
 
     def to_straight(self, xyz: np.ndarray, tets: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

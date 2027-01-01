@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — changes since 3.1.0
+
+### Bug fixes
+
+- **A port could lose its mode between the frequencies of a sweep.** A port face with several materials (microstrip,
+  coplanar line, dielectric waveguide) is solved at every frequency, and its modes are followed from one to the next.
+  Far below the frequencies computed before, the mode of a line was expected below cutoff. In a sweep from 0.1 to
+  10 GHz with 5 points, a `ModalPort` on FR4 microstrip therefore kept the mode of 2.6 GHz at 0.1 GHz: S21 was -2.5 dB
+  instead of -0.2 dB. A `WavePort` with more modes than lines could continue with a mode of the box, and so could any
+  port when the mean of the sweep was its middle frequency up to rounding. The port now compares all modes that the
+  solver finds with those it follows, also looks for the mode of a line at its last effective permittivity, and repeats
+  a step through its middle if a mode is missing. Modes close to their cutoff are found as well. Following the modes
+  takes less than half the time.
+
 ## 3.1.0 — changes since 3.0.10
 
 ### Changed behaviour

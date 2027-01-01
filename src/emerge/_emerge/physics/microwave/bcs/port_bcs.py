@@ -809,9 +809,71 @@ class ModalPort(PortBC, Saveable):
             ks = sorted(track, key=lambda k: abs(k - k0))
             k1 = ks[0]
             b1 = track[k1][0]
-            slope = (b1 - track[ks[1]][0]) / (k1**2 - ks[1] ** 2) if len(ks) > 1 else self._ermur
+            # The mean of a sweep, where it starts, may be its middle frequency up to rounding: no slope between the two
+            k2 = next((k for k in ks[1:] if abs(k - k1) > 1e-6 * k1), None)
+            slope = self._ermur if k2 is None else (b1 - track[k2][0]) / (k1**2 - k2**2)
             preds.append(b1 + slope * (k0**2 - k1**2))
         return np.array(preds)
+
+    # [Written by Claude]
+    def _predict_line_beta2(self, k0: float, preds: np.ndarray) -> np.ndarray:
+        """The β² at k0 of the tracked modes that _predict_beta2 puts below cutoff, if they are modes of a line.
+
+        The effective permittivity β²/k0² of a quasi-TEM mode (microstrip, coplanar line) rises with frequency, so the
+        secant of β² over k0² through two frequencies turns negative far below them. But such a mode has no cutoff: it
+        is expected with the β²/k0² of the nearest computed frequency.
+
+        Args:
+            k0 (float): The free space propagation constant
+            preds (np.ndarray): The predicted β² of the tracked modes (_predict_beta2)
+
+        Returns:
+            np.ndarray: The β² of these modes, and preds for the other modes
+        """
+        lines = preds.copy()
+        for i, track in enumerate(self._tracks):
+            k1 = min(track, key=lambda k: abs(k - k0))
+            if np.real(preds[i]) <= 0 < np.real(track[k1][0]):
+                lines[i] = track[k1][0] * (k0 / k1) ** 2
+        return lines
+
+    # [Written by Claude]
+    def _prediction_error(self, k0: float, preds: np.ndarray, beta2: np.ndarray) -> np.ndarray:
+        """The distance of each candidate β² (columns) to the predicted β² of each tracked mode (rows), relative to
+        the largest εr·μr of the port face times k0²."""
+        lines = self._predict_line_beta2(k0, preds)
+        error = np.minimum(np.abs(beta2[None, :] - preds[:, None]), np.abs(beta2[None, :] - lines[:, None]))
+        return error / (self._ermur_max * k0**2)
+
+    # [Written by Claude]
+    def _pick_candidates(
+        self, k0: float, beta2: np.ndarray, fields: np.ndarray, ids: np.ndarray, overlap: float
+    ) -> np.ndarray:
+        """Of all modes that the eigen solver found at k0 those that continue the tracked modes, one for each, matched
+        as in _continue_tracks. The modes closest to the predictions alone need not contain them: after the reference
+        frequency the prediction is rough, and the modes of the box around a line lie in between.
+
+        Args:
+            k0 (float): The free space propagation constant of the modes
+            beta2 (np.ndarray): Their β²
+            fields (np.ndarray): Their transverse field coefficients, one column per mode (any scale and phase)
+            ids (np.ndarray): The coefficients of a mode field that the rows of fields are
+            overlap (float): The least overlap (CMAC) with the tracked mode
+
+        Returns:
+            np.ndarray: The columns of the chosen modes in the given order, fewer than the tracked modes if some of
+                them are not among the modes found
+        """
+        from scipy.optimize import linear_sum_assignment
+
+        refs = np.array([track[min(track, key=lambda k: abs(k - k0))][1][ids] for track in self._tracks])
+        norms = np.outer(np.linalg.norm(refs, axis=1), np.linalg.norm(fields, axis=0))
+        cmac = np.abs(refs.conj() @ fields) ** 2 / norms**2
+        error = self._prediction_error(k0, self._predict_beta2(k0), beta2)
+        rows, cols = linear_sum_assignment(-cmac + 0.5 * error)
+        # Modes with the same β² may return in another combination: the overlap with all of them counts
+        same = np.abs(beta2[cols][:, None] - beta2[None, :]) < 1e-3 * self._ermur_max * k0**2
+        return np.sort(cols[np.sum(cmac[rows] * same, axis=1) >= overlap])
 
     def _continue_tracks(self, k0: float, preds: np.ndarray) -> None:
         """Matches the candidate modes at k0 to the tracked modes and makes them the port modes at k0.
@@ -833,8 +895,7 @@ class ModalPort(PortBC, Saveable):
         norms = np.outer([np.linalg.norm(r) for r in refs], [np.linalg.norm(v) for v in vecs])
         cmac = np.abs(overlap) ** 2 / norms**2
         b2 = np.array([complex(m.beta**2) for m in cands])
-        distance = np.abs(b2[None, :] - preds[:, None]) / (self._ermur_max * k0**2)
-        rows, cols = linear_sum_assignment(-cmac + 0.5 * distance)
+        rows, cols = linear_sum_assignment(-cmac + 0.5 * self._prediction_error(k0, preds, b2))
 
         chosen = []
         for m_i, c_i in zip(rows, cols):

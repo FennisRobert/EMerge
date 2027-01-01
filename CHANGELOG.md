@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — changes since 3.1.0
+## 3.1.1 — changes since 3.1.0
 
 ### Changed behaviour
 
@@ -13,7 +13,7 @@
 
 ### Bug fixes
 
-- **A port could lose its mode between the frequencies of a sweep.** A port face with several materials (microstrip,
+- **A port could lose its mode between the frequencies of a sweep** (#121). A port face with several materials (microstrip,
   coplanar line, dielectric waveguide) is solved at every frequency, and its modes are followed from one to the next.
   Far below the frequencies computed before, the mode of a line was expected below cutoff. In a sweep from 0.1 to
   10 GHz with 5 points, a `ModalPort` on FR4 microstrip therefore kept the mode of 2.6 GHz at 0.1 GHz: S21 was -2.5 dB

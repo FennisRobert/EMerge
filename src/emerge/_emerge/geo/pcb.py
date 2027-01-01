@@ -28,7 +28,7 @@ from .pcb_tools.macro import parse_macro
 from .pcb_tools.calculator import PCBCalculator
 import numpy as np
 from loguru import logger
-from typing import Literal, Callable, overload, Generator
+from typing import Literal, Callable, Iterable, overload, Generator
 from dataclasses import dataclass
 from emsutil import Saveable
 from ..attributes import FiniteThickness, WavePortAttribute, LumpedPortAttribute, LumpedElementAttribute
@@ -1092,7 +1092,7 @@ class StripPath:
         )
         poly = XYPolygon(xs, ys)
 
-        self.pcb._lumped_element(poly, impedance_function, width, length)
+        self.pcb._lumped_element(poly, impedance_function, width, length, layer=self.layer)
         return self.pcb.new(
             x + dx * length, y + dy * length, self.end.width, self.end.direction, trace_layer=self.layer
         )
@@ -1162,15 +1162,14 @@ class StripPath:
             * self.pcb.unit
         )
         poly = XYPolygon(xs, ys)
-        z_gnd = self.pcb.z(ground_layer)
         if td.n_ports == 1:
             
-            self.pcb._lumped_element(poly, td.z_series(), width, length)
+            self.pcb._lumped_element(poly, td.z_series(), width, length, layer=self.layer)
             return self.pcb.new(
                 x + dx * length, y + dy * length, self.end.width, self.end.direction, trace_layer=self.layer
             )
         elif td.n_ports == 2 and td.is_singular():
-            self.pcb._lumped_element(poly, td.z_series(), width, length)
+            self.pcb._lumped_element(poly, td.z_series(), width, length, layer=self.layer)
             return self.pcb.new(
                 x + dx * length, y + dy * length, self.end.width, self.end.direction, trace_layer=self.layer
             )
@@ -1181,13 +1180,12 @@ class StripPath:
             y0l = y*self.pcb.unit - Ry
             dlx = length*dx*self.pcb.unit
             dly = length*dy*self.pcb.unit
-            z_top = self.z*self.pcb.unit
-            dz_m = (self.z-z_gnd)*self.pcb.unit
-            dz = np.abs(self.z-z_gnd)
-            poly_shunt1 = Plate((x0l, y0l, z_top), (Rx*2,Ry*2,0),(0,0,-dz_m))
-            poly_shunt2 = Plate((x0l+dlx, y0l+dly, z_top), (Rx*2,Ry*2,0),(0,0,-dz_m))
+            z_trace, z_gnd, gap = self.pcb._shunt_heights(self.layer, ground_layer)
+            dz = gap/self.pcb.unit
+            poly_shunt1 = Plate((x0l, y0l, z_trace), (Rx*2,Ry*2,0),(0,0,z_gnd-z_trace))
+            poly_shunt2 = Plate((x0l+dlx, y0l+dly, z_trace), (Rx*2,Ry*2,0),(0,0,z_gnd-z_trace))
 
-            self.pcb._lumped_element(poly, td.z_series_pi(), width, length)
+            self.pcb._lumped_element(poly, td.z_series_pi(), width, length, layer=self.layer)
             self.pcb._lumped_element(poly_shunt1, td.z_shunt_pi_1(), width, dz)
             self.pcb._lumped_element(poly_shunt2, td.z_shunt_pi_2(), width, dz)
             return self.pcb.new(
@@ -1686,6 +1684,7 @@ class PCB:
         trace_thickness: float  = 35e-6,
         zs: np.ndarray | None = None,
         thick_traces: bool = False,
+        trace_direction: int | Iterable[int] | None = None,
     ):
         """Creates a new PCB layout class instance
 
@@ -1701,6 +1700,10 @@ class PCB:
             trace_thickness (float, optional): The conductor trace thickness if important. Defaults to 35e-6.
             zs (np.ndarray | None, optional): The z-coordinates of all copper layers; overrides thickness, layers and stack. Defaults to None.
             thick_traces (bool, optional): If traces should be given a thickness and modeled in 3D. Defaults to False.
+            trace_direction (int | Iterable[int] | None, optional): The side of the layer height on which thick traces
+                get their thickness: 1 is up, 0 is centered and -1 is down. Either one value per copper layer, starting at
+                layer 0 (bottom), or a single value for all layers. None extrudes the outer layers away from the board
+                (bottom down, top up) and centers the inner layers. Only used if thick_traces=True. Defaults to None.
         """
 
         self.thickness: float = thickness
@@ -1730,6 +1733,8 @@ class PCB:
             self._zs: np.ndarray = np.linspace(-self.thickness, 0, layers)
             ths = np.diff(self._zs)
             self._stack = [PCBLayer(th, material) for th in ths]
+
+        self._trace_direction: list[int] = self._parse_trace_direction(trace_direction)
 
         self.material: Material = material
         self.trace_material: Material = trace_material
@@ -1823,9 +1828,12 @@ class PCB:
         width: float,
         length: float,
         name: str | None = "LumpedElement",
+        layer: int = -1,
     ) -> None:
+        """Adds a lumped element surface. An XYPolygon is placed at the height of the given layer."""
         if isinstance(poly, XYPolygon):
-            geopoly = poly._finalize(self.cs, name=name)
+            origin = np.array(self.cs.in_global_cs(0, 0, self.z(layer) * self.unit))
+            geopoly = poly._finalize(CoordinateSystem(self.cs.xax, self.cs.yax, self.cs.zax, origin), name=name)
         else:
             geopoly = change_coordinate_system(poly, self.cs)
         # width and length are in PCB units, the attribute and mesh size are in meters
@@ -1852,22 +1860,6 @@ class PCB:
             f"All values are in PCB units (unit={self.unit} m)."
         )
 
-    def _get_z(self, element: RouteElement) -> float:
-        """Return the z-height of a given Route Element
-
-        Args:
-            element (RouteElement): The requested route element
-
-        Returns:
-            float: The z-height.
-        """
-        for path in self.paths:
-            if path._has(element):
-                return path.z
-        raise RouteException(
-            "Requesting z-height of route element that is not contained in a path."
-        )
-
     def __call__(self, name: str) -> StripLine:
         """A quick way to call self.load(x)
 
@@ -1890,6 +1882,86 @@ class PCB:
         """
         return self.load(name)
 
+    def _parse_trace_direction(self, direction: int | Iterable[int] | None) -> list[int]:
+        """The extrusion direction (-1, 0 or 1) of every copper layer, see the trace_direction argument."""
+        n_layers = len(self._zs)
+        if direction is None:
+            directions = [0] * n_layers
+            directions[0] = -1
+            directions[-1] = 1
+            return directions
+        if np.ndim(direction) == 0 and not isinstance(direction, Iterable):
+            directions = [direction] * n_layers
+        else:
+            directions = list(direction)
+        if len(directions) != n_layers:
+            raise ValueError(
+                f"trace_direction has {len(directions)} values, but the PCB has {n_layers} copper layers. "
+                "Provide one value per layer, starting at layer 0 (bottom)."
+            )
+        if any(d not in (-1, 0, 1) for d in directions):
+            raise ValueError(f"trace_direction must be -1 (down), 0 (centered) or 1 (up), got {directions}.")
+        return [int(d) for d in directions]
+
+    def _copper_bottom(self, layer: int) -> float:
+        """The height in meters of the bottom face of the copper of a layer."""
+        z = self.z(layer) * self.unit
+        if not self._thick_traces or self.trace_thickness is None:
+            return z
+        return z + 0.5 * (self._trace_direction[layer] - 1) * self.trace_thickness
+
+    def _facing_side(self, layer: int, other_layer: int) -> float:
+        """The height in meters of the side of the copper of a layer that faces another layer."""
+        z = self._copper_bottom(layer)
+        if self._thick_traces and self.trace_thickness is not None and self.z(other_layer) > self.z(layer):
+            z += self.trace_thickness
+        return z
+
+    def _has_copper(self, layer: int) -> bool:
+        """Whether copper was generated on a layer so far."""
+        n_layers = len(self._zs)
+        return any(poly.layer % n_layers == layer % n_layers for poly in self._poly_out)
+
+    def _shunt_heights(self, layer: int, ground_layer: int) -> tuple[float, float, float]:
+        """The heights in meters of the ends of a shunt element between a trace and a ground, and the gap it bridges.
+
+        Shunt elements are made while routing, before the copper exists. The element starts at the copper of the
+        trace and runs to the height of the ground layer, so it always reaches the ground. Ground copper that grows
+        towards the trace covers its end, so the gap is shorter than the element. An outer ground layer without copper
+        is taken as the bare side of the board.
+
+        Args:
+            layer (int): The layer of the trace
+            ground_layer (int): The layer of the ground
+
+        Returns:
+            tuple[float, float, float]: The height at the trace, the height at the ground, and the gap
+        """
+        n_layers = len(self._zs)
+        z_trace = self._facing_side(layer, ground_layer)
+        z_ground = self.z(ground_layer) * self.unit
+        is_outer = ground_layer % n_layers in (0, n_layers - 1)
+        z_face = z_ground if is_outer and not self._has_copper(ground_layer) else self._facing_side(ground_layer, layer)
+        return z_trace, z_ground, abs(z_trace - z_face)
+
+    def _port_heights(self, layer: int, ground_layer: int) -> tuple[float, float]:
+        """The heights in meters between which a lumped port spans the gap between two layers.
+
+        The port ends at the facing sides of the copper. On a layer without copper (yet), such as a ground that is
+        the bottom of the board, it ends at the layer height.
+
+        Args:
+            layer (int): The layer of the trace
+            ground_layer (int): The layer of the ground
+
+        Returns:
+            tuple[float, float]: The height at the trace and at the ground
+        """
+        def end(ilayer: int, other: int) -> float:
+            return self._facing_side(ilayer, other) if self._has_copper(ilayer) else self.z(ilayer) * self.unit
+
+        return end(layer, ground_layer), end(ground_layer, layer)
+
     def _gen_poly(
         self, xys: list[tuple[float, float]], layer: int, name: str | None = None
     ) -> GeoPolygon | GeoVolume:
@@ -1906,11 +1978,11 @@ class PCB:
             PCBPoly([xy[0] for xy in xys], [xy[1] for xy in xys], layer=layer)
         )
 
-        z_val = self.z(layer)
+        z_val = self._copper_bottom(layer)
         ptags = []
         for x, y in xys:
             px, py, pz = self.cs.in_global_cs(
-                x * self.unit, y * self.unit, z_val * self.unit
+                x * self.unit, y * self.unit, z_val
             )
             ptags.append(gmsh.model.occ.addPoint(px, py, pz))
             self._embedded_points.append((px,py,pz))
@@ -2480,8 +2552,7 @@ class PCB:
 
         xy1 = stripline.right[0]
         xy2 = stripline.left[0]
-        z = self._get_z(stripline) * self.unit
-        z_ground = self.z(ground_layer)* self.unit
+        z, z_ground = self._port_heights(stripline.layer, ground_layer)
         height = z - z_ground
         x1, y1, z1 = self.cs.in_global_cs(
             xy1[0] * self.unit, xy1[1] * self.unit, z_ground
@@ -2552,8 +2623,7 @@ class PCB:
 
         xy1 = np.array(p1) * self.unit
         xy2 = np.array(p2) * self.unit
-        z = self.z(layer) * self.unit
-        z_ground = self.z(ground_layer) * self.unit
+        z, z_ground = self._port_heights(layer, ground_layer)
         height = z - z_ground
 
         width = abs(np.linalg.norm(xy1 - xy2))

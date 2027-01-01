@@ -323,10 +323,10 @@ class Assembler:
 
     def _assemble_materials(
         self, mat_assy: MaterialAssignment, field: Nedelec2, frequency: float
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Evaluates er/ur/tand/cond over all tets and folds loss into er.
 
-        Returns (er, ur, cond, is_frequency_dependent).
+        Returns (er, ur, cond).
         """
         W0 = 2 * np.pi * frequency
         n = field.mesh.n_tets
@@ -343,10 +343,7 @@ class Assembler:
 
         er = er * (1 - 1j * tand) - 1j * cond / (W0 * EPS0)
 
-        is_freq_dep = mat_assy.frequency_dependent() or np.any(
-            (cond > 0) & (cond < self.settings.mw_3d_peclim)
-        )
-        return er, ur, cond, is_freq_dep
+        return er, ur, cond
 
     def _find_conductor_tets(self, field: Nedelec2, bcs: list[BoundaryCondition], cond: np.ndarray) -> np.ndarray:
         """Tets whose conductivity exceeds either the PEC or surf-impedance limit."""
@@ -401,49 +398,38 @@ class Assembler:
                 logger.debug(line)
 
     def _collect_pec_dofs(
-        self, field: Nedelec2, mesh, bcs: list[BoundaryCondition], conductor_tets: np.ndarray, cond: np.ndarray
-    ) -> tuple[set[int], list[int]]:
-        """Collects PEC degrees of freedom from volumetric conductors and
-        explicit PEC boundary conditions. Returns (pec_dof_ids, pec_tri_ids).
+        self, system: SystemPattern, mesh: Mesh3D, bcs: list[BoundaryCondition], conductor_tets: np.ndarray, cond: np.ndarray
+    ) -> np.ndarray:
+        """The mask (n_field,) of the PEC degrees of freedom, from volumetric conductors and explicit PEC boundary
+        conditions. The order of the steps matters: later ones overrule earlier ones.
         """
-        pec_ids: list[int] = []
-        pec_tris: list[int] = []
+        field = system.field
+        pec = np.zeros(field.n_field, dtype=bool)
 
         # Step 1: Add all conductor tet DoF as PEC (0-field)
-        for itet in conductor_tets:
-            pec_ids.extend(field.tet_to_field[:, itet])
-            pec_tris.extend(field.mesh.tet_to_tri[:, itet])
-
-        pec_ids_set = set(pec_ids)
+        conductor_dofs = field.tet_to_field[:, conductor_tets]
+        pec[conductor_dofs] = True
 
         # Step 2: Remove all Robin Bcs
         for bc in select_bc(bcs, RobinBC):
-            tri_ids = field.mesh.get_triangles(bc.tags)
-            dofs = set(field.tri_to_field[:, tri_ids].flatten())
-            pec_ids_set = pec_ids_set.difference(dofs)
+            pec[field.tri_to_field[:, mesh.get_triangles(bc.tags)]] = False
 
         # Step 3: Add back all actual PEC dofs
-        for pec in select_bc(bcs, PEC):
-            logger.trace(f" - Implementing: {pec}")
-            if len(pec.tags) == 0:
+        for bc in select_bc(bcs, PEC):
+            logger.trace(f" - Implementing: {bc}")
+            if len(bc.tags) == 0:
                 continue
-            tri_ids = mesh.get_triangles(pec.tags)
-            edge_ids = mesh.tri_to_edge[:, tri_ids].flatten()
-            pec_ids_set.update(field.edge_to_field[:, edge_ids].flatten())
-            pec_ids_set.update(field.tri_to_field[:, tri_ids].flatten())
-            pec_tris.extend(tri_ids)
+            tri_ids = mesh.get_triangles(bc.tags)
+            pec[field.edge_to_field[:, mesh.tri_to_edge[:, tri_ids]]] = True
+            pec[field.tri_to_field[:, tri_ids]] = True
 
         # Step 4: add back the surface DoFs of PEC volumes, which step 2 freed if a SurfaceImpedance was assigned
-        pec_dofs = np.unique(field.tet_to_field[:, np.flatnonzero(cond[0,0,:] > self.settings.mw_3d_peclim)].flatten())
-        pec_ids_set.update(pec_dofs)
+        pec[field.tet_to_field[:, np.flatnonzero(cond[0, 0, :] > self.settings.mw_3d_peclim)]] = True
 
         # [Written by Claude] Step 5: DoFs that only removed conductor tets touch stay PEC, also when step 2 freed them.
         # A port face that cuts a conductor (the ground and trace of a planar port) would leave them with only the
         # port term, which for a WavePort is zero there: an exactly zero column.
-        assembled = np.ones(field.tet_to_field.shape[1], dtype=bool)
-        assembled[conductor_tets] = False
-        inner = np.setdiff1d(field.tet_to_field[:, conductor_tets], field.tet_to_field[:, assembled])
-        pec_ids_set.update(inner.tolist())
+        pec[conductor_dofs[~system.volume_dofs[conductor_dofs]]] = True
 
         # Step 6: the cubic gradient DoFs on the faces of ports with a computed mode are zero, as in the mode analysis
         edge_pos, face_pos = field.dofset.unmatched_gradients()
@@ -451,12 +437,11 @@ class Assembler:
             for bc in select_bc(bcs, ModalPort):
                 tri_ids = mesh.get_triangles(bc.tags)
                 for i in edge_pos:
-                    pec_ids_set.update(field.tri_to_field[3 * i:3 * (i + 1), tri_ids].flatten().tolist())
+                    pec[field.tri_to_field[3 * i:3 * (i + 1), tri_ids]] = True
                 for j in face_pos:
-                    pec_ids_set.update(field.tri_to_field[3 * field.nedof + j, tri_ids].tolist())
+                    pec[field.tri_to_field[3 * field.nedof + j, tri_ids]] = True
 
-        return pec_ids_set, pec_tris
-
+        return pec
 
     def _prepare_system(
         self,
@@ -466,7 +451,6 @@ class Assembler:
         conductor_tets: np.ndarray,
         robin_bcs: list[RobinBC],
         use_cache: bool,
-        bcs: list[BoundaryCondition] | None = None,
     ) -> tuple[SystemPattern, np.ndarray, np.ndarray]:
         """Returns the system pattern and the volume matrices E, B as data
         arrays on that pattern.
@@ -474,50 +458,21 @@ class Assembler:
         The pattern (and the geometry-only boundary matrices it holds) is
         reused for as long as the field, the set of conductor tets and the
         Robin BC structure stay the same. With use_cache, E and B are stored
-        on the pattern and reused as well.
+        on the pattern and reused while the materials have the same values.
         """
-        from .emr_microwave import tet_mass_stiffness_matrices
-
         key = SystemPattern.compute_key(field, conductor_tets, robin_bcs)
-        system = self._system if (self._system is not None and self._system.key == key) else None
-
-        if system is not None and use_cache and system.cached_E is not None:
-            logger.debug(" - Using cached matrices.")
-            return system, system.cached_E, system.cached_B
-
-        logger.debug(" - Calling matrix assembler...")
-        t0 = time.time()
-        Evec, Bvec, volume_coo_to_csc = tet_mass_stiffness_matrices(
-            field, er, ur, conductor_tets, None if system is None else system.volume_coo_to_csc
-        )
-        if self.settings.mw_curved_elements and bcs is not None:  # [Written by Claude]
-            from .curvilinear import apply_curved
-            ncurved = apply_curved(field, er, ur, conductor_tets, Evec, Bvec, bcs)
-            logger.debug(f' - Curved elements: {ncurved} tetrahedra')
-        t1 = time.time()
-        logger.debug(f' - Assembly speed: {(field.ntets - len(conductor_tets)) / (t1 - t0):.1f} tets/s')
-
-        if system is None:
+        if self._system is None or self._system.key != key:
             if self._system is not None:
                 logger.debug(" - Mesh, conductors or boundary conditions changed: rebuilding the sparsity pattern.")
-            system = SystemPattern(key, field, volume_coo_to_csc, robin_bcs)
-            self._system = system
+            # The old one is released first: it holds matrices
+            self._system = None
             self._periodic_patterns = None
-        elif system.volume_coo_to_csc is None:
-            # [Written by Claude] Dropped after an earlier cached assembly; the volume pattern is the same.
-            volume_coo_to_csc.release_pattern()
-            system.volume_coo_to_csc = volume_coo_to_csc
+            self._system = SystemPattern(key, field, conductor_tets, robin_bcs)
+        system = self._system
 
-        E = system.volume_coo_to_system_data(Evec)
-        del Evec
-        B = system.volume_coo_to_system_data(Bvec)
-        del Bvec
-
-        if use_cache:
-            system.cached_E, system.cached_B = E, B
-            # [Written by Claude] With E and B cached the COO→CSC mapping (two indices per COO entry, the largest
-            # object of the assembly) is not used again, unless the cache is bypassed; then it is rebuilt.
-            system.volume_coo_to_csc = None
+        t0 = time.time()
+        E, B = system.volume_matrices(er, ur, use_cache)
+        logger.debug(f" - Volume matrices of {system.tets.size} tets ready in {time.time() - t0:.3f} s")
         return system, E, B
 
     def _assemble_robin_terms(
@@ -568,7 +523,7 @@ class Assembler:
                     # [Written by Claude] one dense WPBC term per port mode
                     from .wpbc_multimode import assemble_wpbc_multimode
                     logger.debug("    - Assembling dense Wave Port Boundary Condition of all port modes.")
-                    modes = bc.get_modepf_kappa_all(K0, mesh.nodes, mesh.tris[:, tri_ids])
+                    modes = bc.get_modepf_kappa_all(K0, *field.face_geometry(tri_ids))
                     values, wpbc_bvec = assemble_wpbc_multimode(field, tri_ids, system.wave_port_dofs(bc), modes, K0)
                     system.add_wave_port_term(out, bc, values, scale)
                 elif isinstance(bc, FloquetPort):
@@ -715,10 +670,9 @@ class Assembler:
         return np.flatnonzero(mask[keep_indices])
 
     @staticmethod
-    def _solve_ids(NF: int, pec_ids: set[int]) -> np.ndarray:
-        mask = np.ones(NF, dtype=bool)
-        mask[list(pec_ids)] = False
-        return np.flatnonzero(mask)
+    def _solve_ids(pec_dofs: np.ndarray) -> np.ndarray:
+        """The DoFs that are not in the mask pec_dofs."""
+        return np.flatnonzero(~pec_dofs)
 
     # ------------------------------------------------------------------
     # Boundary mode analysis (unchanged -- different field type / shape,
@@ -760,6 +714,8 @@ class Assembler:
         logger.trace(f".boundary face has {len(tri_ids)} triangles.")
 
         boundary_surface = mesh.boundary_surface(port.tags)
+        if field.curved is not None:
+            boundary_surface.curve(field.curved)
         nedlegfield = NedelecLegrange2(boundary_surface, port.cs, dofset)
 
         ermesh = er[:, :, tri_ids]
@@ -851,7 +807,7 @@ class Assembler:
         mesh = field.mesh
         NF = field.n_field
 
-        er, ur, cond, is_frequency_dependent = self._assemble_materials(mat_assy, field, frequency)
+        er, ur, cond = self._assemble_materials(mat_assy, field, frequency)
         conductor_tets = self._find_conductor_tets(field, bcs, cond)
         self._log_conductor_domains(field, mat_assy, bcs, cond)
 
@@ -860,7 +816,7 @@ class Assembler:
         periodic_bcs: list[Periodic] = [bc for bc in bcs if isinstance(bc, Periodic)]
 
         system, E, B = self._prepare_system(
-            field, er, ur, conductor_tets, robin_bcs, cache_matrices and not is_frequency_dependent, bcs=bcs
+            field, er, ur, conductor_tets, robin_bcs, cache_matrices
         )
 
         port_vectors: dict[int | float, np.ndarray] = {}
@@ -869,7 +825,7 @@ class Assembler:
                 port_vectors[mat_index] = np.zeros((NF,), dtype=np.complex128)
 
         logger.debug(" - Implementing PEC Boundary Conditions.")
-        pec_ids, pec_tris = self._collect_pec_dofs(field, mesh, bcs, conductor_tets, cond)
+        pec_dofs = self._collect_pec_dofs(system, mesh, bcs, conductor_tets, cond)
 
         K_data = system.a_plus_alpha_b(E, B, -K0 ** 2)
         if len(robin_bcs) > 0:
@@ -877,7 +833,7 @@ class Assembler:
         self._assemble_robin_terms(system, K_data, field, mesh, K0, er, robin_bcs, port_vectors=port_vectors)
         K = system.as_csc_matrix(K_data)
 
-        solve_ids = self._solve_ids(NF, pec_ids)
+        solve_ids = self._solve_ids(pec_dofs)
         Pmat, keep_indices, has_periodic = self._assemble_periodic_terms(system, field, mesh, K0, periodic_bcs)
         if has_periodic:
             K = self._reduce_periodic(K, Pmat)
@@ -898,7 +854,8 @@ class Assembler:
         )
 
         simjob.solve_ids = solve_ids
-        simjob._pec_tris = pec_tris
+        simjob._pec_dofs = np.flatnonzero(pec_dofs)
+        simjob._conductor_tets = conductor_tets
 
         if has_periodic:
             simjob.P = Pmat
@@ -936,7 +893,7 @@ class Assembler:
         mesh = field.mesh
         NF = field.n_field
 
-        er, ur, cond, is_frequency_dependent = self._assemble_materials(mat_assy, field, frequency)
+        er, ur, cond = self._assemble_materials(mat_assy, field, frequency)
         conductor_tets = self._find_conductor_tets(field, bcs, cond)
         self._log_conductor_domains(field, mat_assy, bcs, cond)
 
@@ -944,11 +901,11 @@ class Assembler:
         periodic_bcs: list[Periodic] = [bc for bc in bcs if isinstance(bc, Periodic)]
 
         system, E, B = self._prepare_system(
-            field, er, ur, conductor_tets, robin_bcs, cache_matrices and not is_frequency_dependent, bcs=bcs
+            field, er, ur, conductor_tets, robin_bcs, cache_matrices
         )
 
         logger.debug("Implementing PEC Boundary Conditions.")
-        pec_ids, pec_tris = self._collect_pec_dofs(field, mesh, bcs, conductor_tets, cond)
+        pec_dofs = self._collect_pec_dofs(system, mesh, bcs, conductor_tets, cond)
 
         background_fields: dict[tuple[float, float], np.ndarray] = {}
 
@@ -958,7 +915,7 @@ class Assembler:
         )
         matrix_fem = system.as_csc_matrix(K_data)
 
-        solve_ids = self._solve_ids(NF, pec_ids)
+        solve_ids = self._solve_ids(pec_dofs)
         Pmat, keep_indices, has_periodic = self._assemble_periodic_terms(system, field, mesh, K0, periodic_bcs)
         if has_periodic:
             matrix_fem = self._reduce_periodic(matrix_fem, Pmat)
@@ -1015,7 +972,7 @@ class Assembler:
         k0 = 2 * np.pi * frequency / C0
         NF = field.n_field
 
-        er, ur, cond, _ = self._assemble_materials(mat_assy, field, frequency)
+        er, ur, cond = self._assemble_materials(mat_assy, field, frequency)
         conductor_tets = self._find_conductor_tets(field, bcs, cond)
         self._log_conductor_domains(field, mat_assy, bcs, cond)
 
@@ -1023,10 +980,10 @@ class Assembler:
         periodic_bcs: list[Periodic] = [bc for bc in bcs if isinstance(bc, Periodic)]
 
         logger.debug("Assembling matrices")
-        system, E, B = self._prepare_system(field, er, ur, conductor_tets, robin_bcs, use_cache=False, bcs=bcs)
+        system, E, B = self._prepare_system(field, er, ur, conductor_tets, robin_bcs, use_cache=False)
 
         logger.debug("Implementing PEC Boundary Conditions.")
-        pec_ids, _ = self._collect_pec_dofs(field, mesh, bcs, conductor_tets, cond)
+        pec_dofs = self._collect_pec_dofs(system, mesh, bcs, conductor_tets, cond)
 
         # Eigenmode assembly has no excitation vectors.
         mass_data = B.copy()
@@ -1034,7 +991,7 @@ class Assembler:
         matrix_stiff = system.as_csc_matrix(E)
         matrix_mass = system.as_csc_matrix(mass_data)
 
-        solve_ids = self._solve_ids(NF, pec_ids)
+        solve_ids = self._solve_ids(pec_dofs)
         Pmat, keep_indices, has_periodic = self._assemble_periodic_terms(system, field, mesh, k0, periodic_bcs)
         if has_periodic:
             matrix_stiff = self._reduce_periodic(matrix_stiff, Pmat)

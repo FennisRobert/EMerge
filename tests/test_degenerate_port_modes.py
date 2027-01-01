@@ -11,7 +11,8 @@ mm = 0.001
 
 def _cross_powers(sim, port, k0) -> np.ndarray:
     """The matrix 1/2 ∬ (E_i × H_j*) · n dS of the stored port modes."""
-    quad = port_face_quadrature(sim.mesh.nodes, sim.mesh.tris[:, sim.mesh.get_triangles(port.tags)], port.cs.zax.np)
+    nodes, tris = sim.mw.basis.face_geometry(sim.mesh.get_triangles(port.tags))
+    quad = port_face_quadrature(nodes, tris, port.cs.zax.np)
     modes = port.get_modes(k0)
     E = [mode.E_function(*quad.points) for mode in modes]
     H = [mode.H_function(*quad.points) for mode in modes]
@@ -66,7 +67,7 @@ if __name__ == "__main__":
 
 
 def test_iterative_modal_analysis_finds_full_cluster():
-    # Round guide (R = 14.91 mm) at 15 GHz: TE01 and the TM11 pair share β = 180.5 rad/m (p'01 = p11). The
+    # Round guide (R = 14.91 mm) at 15 GHz: TE01 and the TM11 pair share β = 181.1 rad/m (p'01 = p11). The
     # iterative solver used to drop both TM11 modes (their x^H B x of a unit vector is below 0.1) and return the
     # TE31 pair instead.
     em.cleanup()
@@ -80,7 +81,9 @@ def test_iterative_modal_analysis_finds_full_cluster():
         sim.mw.modal_analysis(port, 8, direct=False, freq=15e9, target_kz=289.0)
         k0 = 2 * np.pi * 15e9 / 299792458
         betas = np.sort([np.real(mode.beta) for mode in port.get_modes(k0)])[::-1]
-    np.testing.assert_allclose(betas, [289.0, 289.0, 269.7, 238.2, 238.2, 180.5, 180.5, 180.5], atol=0.1)
+    # TE11 (x2), TM01, TE21 (x2), and TE01 with TM11 (x2)
+    roots = np.array([1.841184, 1.841184, 2.404826, 3.054237, 3.054237, 3.831706, 3.831706, 3.831706])
+    np.testing.assert_allclose(betas, np.sqrt(k0**2 - (roots / (14.91 * mm)) ** 2), atol=0.05)
 
 
 def test_modal_port_too_few_propagating_modes():

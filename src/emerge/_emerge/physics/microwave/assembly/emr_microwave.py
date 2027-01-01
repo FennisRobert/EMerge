@@ -21,14 +21,16 @@ from __future__ import annotations
 from typing import Callable
 import numpy as np
 from scipy.sparse import csc_matrix, csr_matrix
-from emr import curlcurl, generalized_eigen_hb, robinbc, robin_abc_order2, periodicbc
+from emr import curlcurl, generalized_eigen_hb, robinbc, robin_abc_order2, periodicbc, volume_assembly
 from ....elements import Nedelec2
 from ....elements.nedleg2 import NedelecLegrange2
 from ....mth.csc_cast import CSCMapping
+from ....curvature import tri6_quadrature
 from ....mth.optimized import gaus_quad_tri
 
 # Quadrature points of the Robin boundary integrals (must match strang(6) in emr/src/microwave/robinbc.rs)
 ROBIN_DPTS = gaus_quad_tri(6)
+CURVED_DPTS = gaus_quad_tri(10)  # the CURVED_RULE of robinbc.rs
 
 
 ############################################################
@@ -36,57 +38,44 @@ ROBIN_DPTS = gaus_quad_tri(6)
 ############################################################
 
 
-def tet_mass_stiffness_matrices(
+# [Written by Claude]
+def _curved_tets(field: Nedelec2) -> tuple[np.ndarray, np.ndarray] | tuple[None, None]:
+    """The curved tetrahedra and their edge displacements for the volume assembly, None if there are none."""
+    if field.curved is None or field.curved.tets.size == 0:
+        return None, None
+    return field.curved.tets, field.curved.displacements
+
+
+# [Written by Claude]
+def add_volume_matrices(
     field: Nedelec2,
     er: np.ndarray,
     ur: np.ndarray,
-    conductor_tets: np.ndarray,
-    cscmap: CSCMapping | None = None,
-) -> tuple[np.ndarray, np.ndarray, CSCMapping]:
-    """Computes the curl-curl Nedelec-2 mass and stiffness matrices
+    tets: np.ndarray,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    E: np.ndarray | None,
+    B: np.ndarray | None,
+) -> None:
+    """Adds the curl-curl (stiffness) and mass matrices of the given tets to data arrays of a fixed CSC pattern.
+
+    Raises a ValueError if an element couples DoFs that are not coupled in the pattern.
 
     Args:
-        field (Nedelec2): The Nedelec2 Field object
-        er (np.ndarray): a 3x3xN array with permittivity tensors
-        ur (np.ndarray): a 3x3xN array with permeability tensors
-
-    Returns:
-        tuple[csr_matrix, csr_matrix]: The stiffness and mass matrix.
+        field (Nedelec2): The basis
+        er (np.ndarray): The permittivity tensors (3, 3, n_tets)
+        ur (np.ndarray): The permeability tensors (3, 3, n_tets)
+        tets (np.ndarray): The indices of the tets to assemble
+        indptr (np.ndarray): The column pointers of the pattern
+        indices (np.ndarray): The row indices of the pattern, sorted in every column
+        E (np.ndarray | None): The data array of the curl-curl matrix, None to skip it
+        B (np.ndarray | None): The data array of the mass matrix, None to skip it
     """
-    tets = field.mesh.tets
-    tris = field.mesh.tris
-    edges = field.mesh.edges
-    nodes = field.mesh.nodes
-
-    tet_to_field = field.tet_to_field
-    tet_to_edge = field.mesh.tet_to_edge
-    tet_to_tri = field.mesh.tet_to_tri
-
-    if field.n_field >= 2**31:
-        raise ValueError(f"{field.n_field} degrees of freedom: the assembly indexes DoFs with int32 (at most 2^31 - 1).")
-    tet_assy = np.arange(tets.shape[1])
-    if conductor_tets.shape[0] > 0:
-        tet_assy = np.delete(tet_assy, conductor_tets)
-    #t0 = time.time()
-    dataE, dataB, rows, cols = curlcurl._matrix_builder(
-        nodes,
-        tets,
-        tris,
-        edges,
-        tet_to_field,
-        tet_to_edge,
-        tet_to_tri,
-        ur,
-        er,
-        tet_assy,
-        field.dofcodes3d,
-        cscmap is None,  # [Written by Claude] rows/cols (int32) only to build a new COO→CSC mapping
+    mesh = field.mesh
+    volume_assembly.assemble_volume(
+        mesh.nodes, mesh.tets, mesh.tris, mesh.edges, field.tet_to_field, mesh.tet_to_edge, mesh.tet_to_tri,
+        tets, field.dofcodes3d, indptr, indices, ur, E, er, B, *_curved_tets(field),
     )
-    #logger.debug(f' - Assembly speed: {(field.ntets -len(conductor_tets))/(t1-t0):.1f} tets/s')
-
-    if cscmap is None:
-        cscmap = CSCMapping.from_rowcol(rows, cols, field.n_field)
-    return dataE, dataB, cscmap
 
 
 def tet_mass_stiffness_matrices_subdom(
@@ -134,6 +123,7 @@ def tet_mass_stiffness_matrices_subdom(
         tet_assy,
         field.dofcodes3d,
         cscmap is None,  # [Written by Claude] rows/cols (int32) only to build a new COO→CSC mapping
+        *_curved_tets(field),
     )
     #logger.debug(f' - Assembly speed: {(field.ntets -len(conductor_tets))/(t1-t0):.1f} tets/s')
 
@@ -163,7 +153,7 @@ def generelized_eigenvalue_matrix(
     nodes = field.local_nodes
     tri_to_edge = field.mesh.tri_to_edge
     dataE, dataB, rows, cols = generalized_eigen_hb._matrix_builder(
-        nodes, tris, edges, tri_to_edge, tri_to_field, ur, er, k0, dofcodes,
+        nodes, tris, edges, tri_to_edge, tri_to_field, ur, er, k0, dofcodes, field.local_displacements(),
     )
 
     nfield = field.n_field
@@ -178,6 +168,32 @@ def generelized_eigenvalue_matrix(
 ############################################################
 
 
+# [Written by Claude]
+def _curved_forcing(nodes: np.ndarray, tris: np.ndarray, Ufunc: Callable) -> np.ndarray:
+    """The excitation on curved triangles as the equivalent field on the straight ones.
+
+    With T = dx/dy (3x2) from the straight to the curved triangle and G = T^T T, the force integral over the curved
+    triangle is the one over the straight triangle with the tangential field sqrt(det G) G^-1 T^T U(x(y)).
+
+    Args:
+        nodes (np.ndarray): The nodes (3, N)
+        tris (np.ndarray): The 6 node triangles (6, n)
+        Ufunc (Callable): The excitation as a function of the global coordinates
+
+    Returns:
+        np.ndarray: The equivalent field (3, nq, n) in global coordinates
+    """
+    points, _, tangents = tri6_quadrature(nodes, tris, CURVED_DPTS)
+    U = np.asarray(Ufunc(*points.reshape(3, -1))).reshape(points.shape)
+    p = nodes[:, tris[:3]]
+    straight = np.stack([p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]], axis=1)  # (3, 2, n)
+    # In the skew basis of the two triangle edges: the contravariant components of U are G^-1 t^T U
+    G = np.einsum("isqn,irqn->qnsr", tangents, tangents)
+    ratio = np.sqrt(np.linalg.det(G)) / np.linalg.norm(np.cross(straight[:, 0], straight[:, 1], axis=0), axis=0)
+    components = np.linalg.solve(G, np.einsum("isqn,iqn->qns", tangents, U)[..., None])[..., 0]
+    return np.einsum("isn,qns->iqn", straight, components) * ratio
+
+
 def assemble_robin_bc_bvec(
     field: Nedelec2,
     surf_triangle_indices: np.ndarray,
@@ -186,11 +202,15 @@ def assemble_robin_bc_bvec(
     Bvec = np.zeros((field.n_field,), dtype=np.complex128)
     vertices = field.mesh.nodes
 
-    xflat, yflat, zflat = robinbc.generate_points_3d(
-        vertices, field.mesh.tris, ROBIN_DPTS, surf_triangle_indices
-    )
-    U_global = Ufunc(xflat, yflat, zflat)
-    U_global_all = U_global.reshape((3, ROBIN_DPTS.shape[1], surf_triangle_indices.shape[0]))
+    nodes, tris = field.face_geometry(surf_triangle_indices)
+    if tris.shape[0] == 6:
+        U_global_all = _curved_forcing(nodes, tris, Ufunc)
+    else:
+        xflat, yflat, zflat = robinbc.generate_points_3d(
+            vertices, field.mesh.tris, ROBIN_DPTS, surf_triangle_indices
+        )
+        U_global = Ufunc(xflat, yflat, zflat)
+        U_global_all = U_global.reshape((3, ROBIN_DPTS.shape[1], surf_triangle_indices.shape[0]))
     Bvec = robinbc.compute_force_entries(
         vertices,
         field.mesh.tris,
@@ -216,7 +236,8 @@ def assemble_robin_bc(
     N = field.n_tri_dofs ** 2
     Bmat = np.zeros(surf_triangle_indices.shape[0] * N, dtype=np.complex128)
     Bmat = robinbc.compute_bc_entries(
-        vertices, field.mesh.tris, Bmat, surf_triangle_indices, gamma, field.dofcodes2d
+        vertices, field.mesh.tris, Bmat, surf_triangle_indices, gamma, field.dofcodes2d,
+        None if field.curved is None else field.curved.tri_displacements(surf_triangle_indices),
     )
     rows, cols = field.tri_rowcol(surf_triangle_indices, other_side=other_side)
     return Bmat, rows, cols

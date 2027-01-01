@@ -62,7 +62,7 @@ def compute_avg_power_flux(
         Sz = 1 / 2 * np.real(Ex * np.conj(Hy) - Ey * np.conj(Hx))
         return nx * Sx + ny * Sy + nz * Sz
 
-    Ptot = surface_integral(field.mesh.nodes, field.mesh.tris, S, None, 5)
+    Ptot = surface_integral(*field.mesh.geometry(), S, None, 5)
     return Ptot
 
 
@@ -90,7 +90,7 @@ def compute_modal_power_flux(
         Sz = 1 / 2 * (Ex * Hy - Ey * Hx)
         return nx * Sx + ny * Sy + nz * Sz
 
-    return surface_integral(field.mesh.nodes, field.mesh.tris, S, None, 5)
+    return surface_integral(*field.mesh.geometry(), S, None, 5)
 
 
 # [Written by Claude]
@@ -113,4 +113,4 @@ def compute_cross_power_flux(
         Sz = 1 / 2 * (Ex * np.conj(Hy) - Ey * np.conj(Hx))
         return nx * Sx + ny * Sy + nz * Sz
 
-    return surface_integral(field.mesh.nodes, field.mesh.tris, S, None, 5)
+    return surface_integral(*field.mesh.geometry(), S, None, 5)

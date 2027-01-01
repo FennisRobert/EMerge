@@ -24,6 +24,7 @@ from emsutil import Saveable
 from loguru import logger
 from ..compiled import MATHLIB
 from .dofsets import DoFSet
+from ..curvature import CurvedGeometry, quadratic_triangles
 
 ############### Nedelec2 Class
 
@@ -92,6 +93,9 @@ class Nedelec2(FEMBasis, Saveable):
         self._dof_mapping: dict[int, int] = dict()
         self._partitioned: bool = False
         self._split_tris: list[int] = []
+
+        # The curved elements, None if all elements are straight
+        self.curved: CurvedGeometry | None = None
         self.diagnose()
         
     def compute_global_dofcodes(self) -> np.ndarray:
@@ -237,19 +241,16 @@ class Nedelec2(FEMBasis, Saveable):
         for sublist in list_tags:
             tags.extend(sublist)
 
-        split_tets = []
         split_edges = []
-        split_tris = []
+        copied_tet_of_tri: dict[int, int] = {}
 
         for tag in tags:
             stets, stris, sedges = self._partition_dof_face(tag)
-            split_tets.extend(stets)
             split_edges.extend(sedges)
-            split_tris.extend(stris)
+            copied_tet_of_tri.update(zip((int(t) for t in stris), (int(t) for t in stets)))
 
-        split_edges = sorted(list(set(split_edges)))
-        split_tris = sorted(list(set(split_tris)))
-        split_tets = self._copied_side_tets(split_tets, split_tris, split_edges)
+        split_edges = sorted({int(e) for e in split_edges})
+        split_tris = sorted(copied_tet_of_tri)
         self._split_tris = split_tris
 
         NF = self.n_field
@@ -265,9 +266,16 @@ class Nedelec2(FEMBasis, Saveable):
 
         self.n_field = self.n_field + self.nedof * NE_SPLIT + dofset.n_face_dofs*NF_SPLIT
 
-        for tet in split_tets:
-            for i, idof in enumerate(self.tet_to_field[:, tet]):
-                self.tet_to_field[i, tet] = self._dof_mapping.get(idof, idof)
+        # The side is decided per edge and per triangle: a tet between two sheets can be on the copied side of one
+        # and on the original side of the other.
+        n_edge_rows = 6 * self.nedof
+        for iedge, tets in self._copied_side_tets(copied_tet_of_tri, split_edges).items():
+            for tet in tets:
+                rows = np.flatnonzero(self.mesh.tet_to_edge[:, tet] == iedge)[0] + 6 * np.arange(self.nedof)
+                self.tet_to_field[rows, tet] = [self._dof_mapping[idof] for idof in self.tet_to_field[rows, tet]]
+        for itri, tet in copied_tet_of_tri.items():
+            rows = n_edge_rows + np.flatnonzero(self.mesh.tet_to_tri[:, tet] == itri)[0] + 4 * np.arange(self.nfdof)
+            self.tet_to_field[rows, tet] = [self._dof_mapping[idof] for idof in self.tet_to_field[rows, tet]]
 
         for itri in split_tris:
             for i, idof in enumerate(self.tri_to_field[:, itri]):
@@ -283,25 +291,28 @@ class Nedelec2(FEMBasis, Saveable):
         self._partitioned = True
 
     # [Written by Claude]
-    def _copied_side_tets(self, face_tets: list[int], split_tris: list[int], split_edges: list[int]) -> list[int]:
-        """All tets on the copied side of the sheets that contain a split edge.
+    def _copied_side_tets(self, copied_tet_of_tri: dict[int, int], split_edges: list[int]) -> dict[int, list[int]]:
+        """The tets on the copied side of the sheet around every split edge.
 
-        face_tets are the tets on the copied side that share a face with a sheet triangle. The tets that
-        only touch the sheet through an edge must use the copied DoFs of that edge as well, otherwise the
-        two sides stay connected through them. Around every split edge the ring of tets is cut in two by the
-        two sheet triangles on that edge; the half that holds the face tets is the copied side.
+        The tets that only touch the sheet through an edge must use the copied DoFs of that edge as well, otherwise
+        the two sides stay connected through them. Around every split edge the ring of tets is cut in two by the
+        two sheet triangles on that edge; the half that holds the copied side tets of these triangles is the copied
+        side. Tets on the copied side of another sheet do not count: they can be on the original side of this one.
 
         Args:
-            face_tets (list[int]): The tets on the copied side that share a face with the sheet
-            split_tris (list[int]): The sheet triangles
+            copied_tet_of_tri (dict[int, int]): Per sheet triangle the tet on its copied side
             split_edges (list[int]): The split (interior) sheet edges
 
         Returns:
-            list[int]: The sorted tets on the copied side that contain a split edge or a sheet triangle
+            dict[int, list[int]]: Per split edge the tets on the copied side that contain it
         """
         mesh = self.mesh
-        sheet = set(split_tris)
-        copied = set(face_tets)
+        # The copied side tets of the sheet triangles on every split edge
+        start_tets: dict[int, set[int]] = {ie: set() for ie in split_edges}
+        for itri, itet in copied_tet_of_tri.items():
+            for ie in mesh.tri_to_edge[:, itri].tolist():
+                if ie in start_tets:
+                    start_tets[ie].add(itet)
 
         # Tets around every split edge
         hit = np.flatnonzero(np.isin(mesh.tet_to_edge, split_edges))
@@ -310,29 +321,29 @@ class Nedelec2(FEMBasis, Saveable):
         for ie, itet in zip(mesh.tet_to_edge[rows, cols].tolist(), cols.tolist()):
             edge_tets.setdefault(ie, []).append(itet)
 
-        result = set(face_tets)
+        result: dict[int, list[int]] = {}
         for ie in split_edges:
             ring = edge_tets.get(ie, [])
             # Neighbours in the ring share a triangle that contains the edge (and is not a sheet triangle)
             face_tet: dict[int, list[int]] = {}
             for itet in ring:
                 for itri in mesh.tet_to_tri[:, itet].tolist():
-                    if itri not in sheet and ie in mesh.tri_to_edge[:, itri]:
+                    if itri not in copied_tet_of_tri and ie in mesh.tri_to_edge[:, itri]:
                         face_tet.setdefault(itri, []).append(itet)
             neighbours: dict[int, list[int]] = {itet: [] for itet in ring}
             for pair in face_tet.values():
                 if len(pair) == 2:
                     neighbours[pair[0]].append(pair[1])
                     neighbours[pair[1]].append(pair[0])
-            stack = [itet for itet in ring if itet in copied]
+            stack = list(start_tets[ie])
             seen = set(stack)
             while stack:
                 for nb in neighbours[stack.pop()]:
                     if nb not in seen:
                         seen.add(nb)
                         stack.append(nb)
-            result |= seen
-        return sorted(result)
+            result[ie] = sorted(seen)
+        return result
 
     def _partition_dof_face(self, tag: int) -> None:
         """Splits DOFs on a specific face tag between two volumes.
@@ -404,6 +415,22 @@ class Nedelec2(FEMBasis, Saveable):
 
         return split_tets, split_tris, split_edges
 
+    # [Written by Claude]
+    def face_geometry(self, tri_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The nodes and triangles for integrals over a face, with 6 node triangles if it is curved."""
+        d = None if self.curved is None else self.curved.tri_displacements(tri_ids)
+        return quadratic_triangles(self.mesh.nodes, self.mesh.tris[:, tri_ids], d)
+
+    # [Written by Claude]
+    def _to_straight(
+        self, xs: np.ndarray, ys: np.ndarray, zs: np.ndarray, tet_mapping: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The points (3, n) in the straight elements, which of them are in curved ones and D = dx/dy there."""
+        xyz = np.array([xs, ys, zs])
+        if getattr(self, "curved", None) is None:
+            return xyz, np.zeros(0, dtype=np.int64), np.zeros((0, 3, 3))
+        return self.curved.to_straight(xyz, tet_mapping)
+
     def interpolate(
         self,
         field: np.ndarray,
@@ -419,8 +446,9 @@ class Nedelec2(FEMBasis, Saveable):
         """
 
         tetids = self._all_tet_ids
+        xyz, curved_points, D = self._to_straight(xs, ys, zs, tet_mapping)
         vals = MATHLIB.ned2_tet_interp(
-            np.array([xs, ys, zs]),
+            xyz,
             field,
             self.mesh.tets,
             self.mesh.tris,
@@ -433,6 +461,10 @@ class Nedelec2(FEMBasis, Saveable):
             tet_mapping,
             self.dofcodes3d
         )
+        if curved_points.size > 0:
+            # The field transforms with D^-T
+            vals = np.array(vals)
+            vals[:, curved_points] = np.linalg.solve(D.transpose(0, 2, 1), vals[:, curved_points].T[:, :, None])[:, :, 0].T
         n_zeros = np.isnan(vals).sum()
         if not usenan and n_zeros > 0:
             logger.debug(f"Converted {n_zeros} to zeros.")
@@ -454,8 +486,9 @@ class Nedelec2(FEMBasis, Saveable):
         Interpolates the curl of the field at the given points.
         """
         tetids = self._all_tet_ids
-        vals = vals = MATHLIB.ned2_tet_interp_curl(
-            np.array([xs, ys, zs]),
+        xyz, curved_points, D = self._to_straight(xs, ys, zs, tet_mapping)
+        vals = MATHLIB.ned2_tet_interp_curl(
+            xyz,
             field,
             self.mesh.tets,
             self.mesh.tris,
@@ -469,6 +502,10 @@ class Nedelec2(FEMBasis, Saveable):
             tet_mapping,
             self.dofcodes3d
         )
+        if curved_points.size > 0:
+            # The curl transforms with D / det(D)
+            vals = np.array(vals)
+            vals[:, curved_points] = np.einsum("nij,jn->in", D, vals[:, curved_points]) / np.linalg.det(D)
         n_zeros = np.isnan(vals).sum()
         if not usenan and n_zeros > 0:
             logger.debug(f"Converted {n_zeros} to zeros.")
@@ -489,6 +526,8 @@ class Nedelec2(FEMBasis, Saveable):
         vals = MATHLIB.index_interp(
             np.array([xs, ys, zs]), self.mesh.tets, self.mesh.nodes, tetids
         )
+        if getattr(self, "curved", None) is not None:
+            vals = self.curved.locate(np.array([xs, ys, zs]), vals)
 
         n_zeros = np.isnan(vals).sum()
 

@@ -4,8 +4,9 @@
 //! The phase factor exp(j k0 r.x') of a direction r and a surface point x' is the same for every excitation
 //! at one frequency, so it is computed once and applied to the n x E and n x H of all excitations. The result
 //! is the same as calling `stratton_chu_ff` once per excitation.
+use super::sc::sample_magnitudes;
 use crate::constants::{PI, Z0};
-use ndarray::{Array2, ArrayView2};
+use ndarray::{s, Array2, ArrayView2};
 use num_complex::Complex64 as c64;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
 use pyo3::prelude::*;
@@ -16,7 +17,7 @@ const LR: f64 = 0.001;
 /// Far field E and H (3 K, N) in directions tpout = (theta, phi) for K excitations.
 ///
 /// ein/hin (3 K, Ns): the surface E and H of excitation k in rows 3k..3k+3, at the points vis (3, Ns) with
-/// the weighted normals wns (3, Ns). A surface point is used when its |E| exceeds LR times the largest |E|
+/// the weighted normals wns (3, Ns). A surface point is used when its field exceeds LR times the largest
 /// of any excitation's own maximum (the union of the points `stratton_chu_ff` uses per excitation).
 pub fn stratton_chu_ff_multi(
     ein: &ArrayView2<c64>,
@@ -33,9 +34,8 @@ pub fn stratton_chu_ff_multi(
         // surface points that matter for at least one excitation
         let mut keep = vec![false; ns];
         for e in 0..k {
-            let mag: Vec<f64> = (0..ns)
-                .map(|i| (0..3).map(|c| ein[[3 * e + c, i]].norm_sqr()).sum::<f64>().sqrt())
-                .collect();
+            let rows = s![3 * e..3 * e + 3, ..];
+            let mag = sample_magnitudes(&ein.slice(rows), &hin.slice(rows));
             let level = mag.iter().cloned().fold(f64::NEG_INFINITY, f64::max) * LR;
             for i in 0..ns {
                 keep[i] |= mag[i] > level;

@@ -39,6 +39,7 @@ def _sweep(groups: int, fields: bool = True, distributed: bool = False):
         data = sim.mw.run_sweep(frequency_groups=groups)
     Sp = np.array(data.scalar.grid.Sp)
     n_fields = [len(fd._fields) for fd in data.field]
+    sim.settings.mw_sweep_fields = True      # all simulations of a process share the settings
     em.cleanup()
     return Sp, n_fields, released
 

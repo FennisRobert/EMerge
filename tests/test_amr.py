@@ -253,3 +253,102 @@ def test_hzaura_freeform_face():
     near = best < 0.02
     assert near.sum() > 100
     assert best[near].max() < 5e-4, best[near].max()
+
+
+# [Written by Claude]
+def test_error_indicator_residuals():
+    """The residuals of the error indicator vanish with the mesh size, on the ports, the second order ABC and a
+    lumped port sheet. A wrong scale or sign of any term leaves a residual as large as the excitation."""
+    import emerge as em
+    import numpy as np
+    from emerge._emerge.physics.microwave.adaptive_mesh import FaceResidualData, compute_residual_terms
+
+    def waveguide(port):
+        def build(model):
+            box = em.geo.Box(0.02286, 0.02, 0.01016)
+            model.commit_geometry()
+            return lambda: [getattr(model.mw.bc, port)(box.face(s), i + 1) for i, s in enumerate(("front", "back"))]
+        return build
+
+    def dipole(model):
+        w = 0.02
+        box = em.geo.Box(2 * w, 2 * w, 2 * w, position=(-w, -w, -w))
+        plate = em.geo.Plate(np.array([-0.002, 0, -0.003]), np.array([0.004, 0, 0]), np.array([0, 0, 0.006]))
+        model.commit_geometry()
+
+        def assign():
+            model.mw.bc.LumpedPort(plate, 1, width=0.004, height=0.006, direction=em.ZAX, Z0=50)
+            model.mw.bc.AbsorbingBoundary(box.boundary())
+        return assign
+
+    def residuals(build, resolution):
+        em.cleanup()
+        model = em.Simulation("Residuals", loglevel="ERROR")
+        assign = build(model)
+        model.mw.set_resolution(resolution)
+        model.mw.set_frequency_range(9e9, 10e9, 2)
+        model.generate_mesh()
+        assign()
+        data, faces = model.mw._run_adaptive_mesh(1, 10e9)
+        field = data.field[-1]
+        norms = np.sqrt(compute_residual_terms(field, faces, 1)[0].sum(axis=1))
+        # The same without the excitation: the size of the port term
+        faces._sources = []
+        no_source = np.sqrt(compute_residual_terms(field, faces, 1)[0].sum(axis=1))
+        return norms, no_source, faces
+
+    for port in ("RectangularWaveguide", "ModalPort", "WavePort"):
+        coarse, _, _ = residuals(waveguide(port), 0.4)
+        fine, no_source, _ = residuals(waveguide(port), 0.1)
+        assert np.all(fine < 0.4 * coarse), (port, coarse, fine)
+        assert fine[3] < 0.03 * no_source[3], (port, fine, no_source)
+
+    coarse, _, _ = residuals(dipole, 0.4)
+    fine, no_source, faces = residuals(dipole, 0.2)
+    assert np.any(faces.kind == FaceResidualData.FACE_SHEET)
+    assert np.all(fine < 0.85 * coarse), (coarse, fine)
+    assert fine[2] < 0.7 * no_source[2], (fine, no_source)
+    em.cleanup()
+
+
+# [Written by Claude]
+def test_error_indicator_excitations_and_threads():
+    """The indicator of all excitations is the sum of the separate ones, and does not depend on the thread count."""
+    import emerge as em
+    import emr
+    import numpy as np
+    from emerge._emerge.physics.microwave.adaptive_mesh import compute_error_estimate, compute_residual_terms
+
+    em.cleanup()
+    model = em.Simulation("Excitations", loglevel="ERROR")
+    box = em.geo.Box(0.02286, 0.03, 0.01016)
+    model.commit_geometry()
+    model.mw.set_resolution(0.2)
+    model.mw.set_frequency_range(9e9, 10e9, 2)
+    model.generate_mesh()
+    model.mw.bc.WavePort(box.face("front"), 1)
+    model.mw.bc.ModalPort(box.face("back"), 2)
+    data, faces = model.mw._run_adaptive_mesh(1, 10e9)
+    field = data.field[-1]
+    threads = emr.pool.get_num_threads()
+    try:
+        results = []
+        for n in (1, 3):
+            emr.pool.set_num_threads(n)
+            results.append(compute_error_estimate(field, faces)[0])
+        np.testing.assert_array_equal(*results)
+    finally:
+        emr.pool.set_num_threads(threads)
+    separate = [compute_residual_terms(field, faces, i)[0] for i in (1, 2)]
+    together, _ = compute_residual_terms(field, faces, 1, 2)
+    np.testing.assert_allclose(together, separate[0] + separate[1], rtol=1e-12)
+    np.testing.assert_allclose(results[0] ** 2, together.sum(axis=0), rtol=1e-12)
+
+    field._fields[2] = field._fields[2] * np.nan
+    try:
+        compute_error_estimate(field, faces)
+    except ValueError as e:
+        assert "Non-finite" in str(e)
+    else:
+        raise AssertionError("A NaN solution must raise an error")
+    em.cleanup()

@@ -59,6 +59,7 @@ def _surface_mesh(nodes: np.ndarray, tris: np.ndarray, normal: np.ndarray):
             self.centroids = np.array([])
             self.tri_to_edge = np.array([])
             self.edge_to_tri = dict()
+            self.displacements = None             # flat triangles: new nodes on a curve lie on it
             self.update()
 
     return _FaceMesh(nodes, tris, normal)

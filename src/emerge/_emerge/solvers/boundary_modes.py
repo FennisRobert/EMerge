@@ -54,6 +54,7 @@ class SolverARPACK_BMA(EigSolver):
         direct: bool = False,
         keep_evanescent: bool = True,
         descending: bool = False,
+        every: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Find the nmodes boundary modes closest to the shifts.
 
@@ -67,6 +68,8 @@ class SolverARPACK_BMA(EigSolver):
             keep_evanescent (bool, optional): Keep modes with β² <= 0. Defaults to True.
             descending (bool, optional): Return the modes with the largest β² instead of those closest to the
                 shifts. Defaults to False.
+            every (bool, optional): Return all valid modes that were found on the way, the closest to the shifts first,
+                instead of only nmodes. Defaults to False.
 
         Returns:
             tuple[np.ndarray, np.ndarray]: The eigenvalues λ and the eigenvectors (columns)
@@ -76,19 +79,29 @@ class SolverARPACK_BMA(EigSolver):
         shifts_arr = np.array([complex(sh).real for sh in shifts])
         kmax2 = abs(kmax2)
 
-        if direct or n < self.dense_limit:
+        # [Written by Claude] With every the shifts are predictions close to the modes (mode tracking). The dense solver
+        # is accurate relative to the largest eigenvalue only, and loses the mode of a line at 1 MHz. It also takes
+        # more than 1 s for 400 unknowns, the iterative solver 20 ms.
+        if direct or n < (100 if every else self.dense_limit):
             logger.debug(f"{_pfx(self.pre)} LAPACK: all {n} boundary modes")
             lam, vecs = eig(A.toarray(), B.toarray(), check_finite=False)
             lam, vecs = self._valid(A, B, lam, vecs, kmax2, keep_evanescent)
         else:
-            lam, vecs = self._shift_invert(A, B, nmodes, shifts_arr, kmax2, keep_evanescent, extra=6)
+            # The same start vector in every tracking solve: a sweep that is repeated gives the same S-parameters to the
+            # last digit, as with the dense solver.
+            v0 = np.random.default_rng(1).standard_normal(n).astype(np.complex128) if every else None
+            lam, vecs = self._shift_invert(A, B, nmodes, shifts_arr, kmax2, keep_evanescent, extra=6, v0=v0)
             if lam.shape[0] < nmodes:
-                more = self._shift_invert(A, B, nmodes, shifts_arr, kmax2, keep_evanescent, extra=max(2 * nmodes, 12))
+                more = self._shift_invert(
+                    A, B, nmodes, shifts_arr, kmax2, keep_evanescent, extra=max(2 * nmodes, 12), v0=v0
+                )
                 lam, vecs = self._unique(*_join((lam, vecs), more), kmax2)
             if lam.shape[0] < nmodes and not descending:
                 for sh in shifts_arr[shifts_arr < 0]:
                     for q in self.widen_factors:
-                        more = self._shift_invert(A, B, nmodes, np.array([q**2 * sh]), kmax2, keep_evanescent, extra=6)
+                        more = self._shift_invert(
+                            A, B, nmodes, np.array([q**2 * sh]), kmax2, keep_evanescent, extra=6, v0=v0
+                        )
                         lam, vecs = self._unique(*_join((lam, vecs), more), kmax2)
                         if lam.shape[0] >= nmodes:
                             break
@@ -99,7 +112,7 @@ class SolverARPACK_BMA(EigSolver):
             order = np.argsort(lam.real, kind="stable")[:nmodes]
         else:
             distance = np.min(np.abs(lam.real[:, None] - shifts_arr[None, :]), axis=1)
-            order = np.argsort(distance, kind="stable")[:nmodes]
+            order = np.argsort(distance, kind="stable")[: None if every else nmodes]
         logger.debug(f"{_pfx(self.pre)} {order.shape[0]} boundary modes near β² = {[-s for s in shifts_arr]}")
         return lam[order], vecs[:, order]
 
@@ -112,8 +125,10 @@ class SolverARPACK_BMA(EigSolver):
         kmax2: float,
         keep_evanescent: bool,
         extra: int,
+        v0: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """One shift-invert Arnoldi solve per cluster of shifts; returns the valid, unique modes."""
+        """One shift-invert Arnoldi solve per cluster of shifts, each started with v0 (a random vector if None); returns
+        the valid, unique modes."""
         n = A.shape[0]
         # Shifts closer than 5 % of kmax² share one factorization (at their mean)
         clusters: list[list[float]] = []
@@ -138,7 +153,7 @@ class SolverARPACK_BMA(EigSolver):
                 continue
             op = LinearOperator(A.shape, matvec=lambda x, lu=lu: lu.solve(B @ x), dtype=np.complex128)
             try:
-                theta, v = eigs(op, k=k, which="LM", ncv=min(n - 1, max(3 * k, 40)), tol=1e-9)
+                theta, v = eigs(op, k=k, which="LM", ncv=min(n - 1, max(3 * k, 40)), tol=1e-9, v0=v0)
             except ArpackNoConvergence as err:
                 logger.debug(f"{_pfx(self.pre)} ARPACK: {len(err.eigenvalues)}/{k} modes converged at β² = {-sigma:.1f}")
                 theta, v = err.eigenvalues, err.eigenvectors

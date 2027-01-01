@@ -1,9 +1,9 @@
 //! Assembly of the Nedelec-Lagrange triangle matrices of the generalized port mode eigenvalue problem.
 use crate::compiled::ccbf::{_eval_curl_f_2d, _eval_f_2d, parse_dofcode};
 use crate::compiled::legrange::{_ne_grad_tri, _ne_tri, _nv_grad_tri, _nv_tri};
-use crate::microwave::curlcurl::write_block_rowcol;
-use crate::mth::complex::{_gqi, _gqi2, mat3_at, matinv, matmul_2d, CM3};
-use crate::mth::float::tri_coefficients;
+use crate::microwave::curlcurl::{congruence, displacement_gradient, write_block_rowcol};
+use crate::mth::complex::{_gqi, _gqi2, mat3_at, matinv, CM3};
+use crate::mth::float::{inv2, tri_coefficients, M3};
 use crate::mth::quadrature::strang;
 use ndarray::{s, Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis};
 use num_complex::Complex64 as c64;
@@ -14,20 +14,38 @@ use rayon::prelude::*;
 const IVEC: [usize; 3] = [0, 1, 0];
 const JVEC: [usize; 3] = [1, 2, 2];
 
-/// Upper-left 2x2 block of a complex 3x3 matrix.
-fn block2(m: &CM3) -> [[c64; 2]; 2] {
-    [[m[0][0], m[0][1]], [m[1][0], m[1][1]]]
+/// [Written by Claude] The transverse block of μ⁻¹ acts on v × z, with v = ∇e_z + jβ e_t: the tensor r with
+/// v·(r v) = (v × z)·μ⁻¹(v × z). The zz element is kept.
+fn rotate_transverse(m: &CM3) -> CM3 {
+    let mut r = *m;
+    (r[0][0], r[0][1], r[1][0], r[1][1]) = (m[1][1], -m[1][0], -m[0][1], m[0][0]);
+    r
+}
+
+/// The transverse (2x2) block of the tensor of every quadrature point times the vectors (2, nq).
+fn apply_transverse(tensors: &[CM3], v: &ArrayView2<c64>) -> Array2<c64> {
+    Array2::from_shape_fn((2, v.ncols()), |(r, q)| tensors[q][r][0] * v[[0, q]] + tensors[q][r][1] * v[[1, q]])
+}
+
+/// The zz element of the tensor of every quadrature point times the values (nq).
+fn apply_axial(tensors: &[CM3], v: &ArrayView1<c64>) -> Array1<c64> {
+    Array1::from_shape_fn(v.len(), |q| tensors[q][2][2] * v[q])
 }
 
 /// Nedelec-2 / Lagrange-2 triangle matrices A and B of the generalized eigenproblem for one triangle.
+///
+/// [Written by Claude] disp holds the in-plane displacements of the edge midpoints of a curved triangle. As in
+/// ned2_tet_stiff_mass_curved it is a straight triangle with the tensors D^T μ⁻¹ D / det D and det D D^-1 ε D^-T,
+/// where D is the identity along the direction of propagation.
 pub fn generalized_matrix_gq(
     tri_vertices: &ArrayView2<f64>,
     urinv: &CM3,
     er: &CM3,
     k0: f64,
     dofcodes: &[i64],
+    disp: Option<[[f64; 3]; 3]>,
 ) -> (Array2<c64>, Array2<c64>) {
-    let dpts = strang(7);
+    let dpts = strang(if disp.is_some() { 10 } else { 7 });
     let (typearry, indexarry) = parse_dofcode(dofcodes);
     let ndof = dofcodes.len();
     let n = ndof + 6;
@@ -43,10 +61,20 @@ pub fn generalized_matrix_gq(
     let coeff = Array2::from_shape_fn((3, 3), |(r, m)| rows[r][m]);
     let (cv, csv) = (coeff.view(), cs.view());
 
-    let urinv_z = urinv[2][2];
-    let er_z = er[2][2];
-    let urinv2 = block2(urinv);
-    let er2 = block2(er);
+    let (urinv, er): (Vec<CM3>, Vec<CM3>) = (0..dpts.ncols())
+        .map(|q| {
+            let Some(d) = &disp else { return (*urinv, *er) };
+            let grads: [[f64; 2]; 3] = std::array::from_fn(|i| [bbs[i], ccs[i]]);
+            let lam: [f64; 3] = std::array::from_fn(|i| dpts[[1 + i, q]]);
+            let g = displacement_gradient(d, &[0, 1, 2].map(|e| (IVEC[e], JVEC[e])), &grads, &lam);
+            let d2 = [[1.0 + g[0][0], g[0][1]], [g[1][0], 1.0 + g[1][1]]];
+            let (det, i2) = (d2[0][0] * d2[1][1] - d2[0][1] * d2[1][0], inv2(&d2));
+            let d3: M3 = [[d2[0][0], d2[0][1], 0.0], [d2[1][0], d2[1][1], 0.0], [0.0, 0.0, 1.0]];
+            let inv_t: M3 = [[i2[0][0], i2[1][0], 0.0], [i2[0][1], i2[1][1], 0.0], [0.0, 0.0, 1.0]];
+            (congruence(&d3, urinv, &d3, 1.0 / det), congruence(&inv_t, er, &inv_t, det))
+        })
+        .unzip();
+    let urinv: Vec<CM3> = urinv.iter().map(rotate_transverse).collect();
 
     let mut all_fdof = Array3::<c64>::zeros((ndof, 2, dpts.ncols()));
     let mut all_fdof_curl = Array2::<c64>::zeros((ndof, dpts.ncols()));
@@ -93,9 +121,9 @@ pub fn generalized_matrix_gq(
     let mut bzz_mass = Array2::<c64>::zeros((6, 6));
     for idof1 in 0..ndof {
         let f1 = all_fdof.index_axis(Axis(0), idof1);
-        let fcurl1 = all_fdof_curl.index_axis(Axis(0), idof1).map(|v| urinv_z * v);
-        let er_f1 = matmul_2d(&er2, &f1);
-        let ur_f1 = matmul_2d(&urinv2, &f1);
+        let fcurl1 = apply_axial(&urinv, &all_fdof_curl.index_axis(Axis(0), idof1));
+        let er_f1 = apply_transverse(&er, &f1);
+        let ur_f1 = apply_transverse(&urinv, &f1);
         for idof2 in 0..ndof {
             let f2 = all_fdof.index_axis(Axis(0), idof2);
             att_stiff[[idof1, idof2]] = _gqi(&fcurl1.view(), &all_fdof_curl.index_axis(Axis(0), idof2), weights);
@@ -107,8 +135,8 @@ pub fn generalized_matrix_gq(
         }
     }
     for idof1 in 0..6 {
-        let ur_g1 = matmul_2d(&urinv2, &all_fdof_grad.index_axis(Axis(0), idof1));
-        let er_f1z = all_fdof_z.index_axis(Axis(0), idof1).map(|v| er_z * v);
+        let ur_g1 = apply_transverse(&urinv, &all_fdof_grad.index_axis(Axis(0), idof1));
+        let er_f1z = apply_axial(&er, &all_fdof_z.index_axis(Axis(0), idof1));
         for idof2 in 0..6 {
             bzz_stiff[[idof1, idof2]] = _gqi2(&ur_g1.view(), &all_fdof_grad.index_axis(Axis(0), idof2), weights);
             bzz_mass[[idof1, idof2]] = _gqi(&er_f1z.view(), &all_fdof_z.index_axis(Axis(0), idof2), weights);
@@ -140,6 +168,7 @@ pub fn _matrix_builder(
     er: &ArrayView3<c64>,
     k0: f64,
     dofcodes: &ArrayView1<i64>,
+    displacements: Option<ArrayView3<f64>>,
 ) -> CooC {
     crate::pool::install(|| {
         let codes = dofcodes.to_vec();
@@ -159,7 +188,11 @@ pub fn _matrix_builder(
                 let urt = mat3_at(ur, itri);
                 let ert = mat3_at(er, itri);
                 let tri_nodes = Array2::from_shape_fn((nodes.shape()[0], 3), |(rr, v)| nodes[[rr, tris[[v, itri]] as usize]]);
-                let (esub, bsub) = generalized_matrix_gq(&tri_nodes.view(), &matinv(&urt), &ert, k0, &codes);
+                let disp: Option<[[f64; 3]; 3]> = displacements
+                    .as_ref()
+                    .map(|d| std::array::from_fn(|e| std::array::from_fn(|r| d[[itri, e, r]])))
+                    .filter(|d| *d != [[0.0; 3]; 3]);
+                let (esub, bsub) = generalized_matrix_gq(&tri_nodes.view(), &matinv(&urt), &ert, k0, &codes, disp);
                 let indices: Vec<i64> = (0..n).map(|f| tri_to_field[[f, itri]]).collect();
                 write_block_rowcol(&indices, r, c);
                 for (k, (e, b)) in esub.iter().zip(bsub.iter()).enumerate() {
@@ -172,7 +205,7 @@ pub fn _matrix_builder(
 }
 
 #[pyfunction]
-#[pyo3(name = "_matrix_builder")]
+#[pyo3(name = "_matrix_builder", signature = (nodes, tris, edges, tri_to_edge, tri_to_field, ur, er, k0, dofcodes, displacements = None))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn py_matrix_builder<'py>(
     py: Python<'py>,
@@ -185,6 +218,7 @@ fn py_matrix_builder<'py>(
     er: PyReadonlyArray3<c64>,
     k0: f64,
     dofcodes: PyReadonlyArray1<i64>,
+    displacements: Option<PyReadonlyArray3<f64>>,
 ) -> (
     Bound<'py, PyArray1<c64>>,
     Bound<'py, PyArray1<c64>>,
@@ -199,7 +233,8 @@ fn py_matrix_builder<'py>(
         tri_to_field.as_array(),
     );
     let (u, e, dc) = (ur.as_array(), er.as_array(), dofcodes.as_array());
-    let r = py.allow_threads(|| _matrix_builder(&no, &tr, &ed, &tte, &ttf, &u, &e, k0, &dc));
+    let d = displacements.as_ref().map(|d| d.as_array());
+    let r = py.allow_threads(|| _matrix_builder(&no, &tr, &ed, &tte, &ttf, &u, &e, k0, &dc, d));
     (
         r.0.into_pyarray_bound(py),
         r.1.into_pyarray_bound(py),

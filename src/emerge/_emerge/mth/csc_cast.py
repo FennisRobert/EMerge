@@ -28,8 +28,8 @@ from dataclasses import dataclass
 
 @dataclass
 class CSCMapping:
-    indptr: np.ndarray | None
-    indices: np.ndarray | None
+    indptr: np.ndarray
+    indices: np.ndarray
     target_csc: np.ndarray
     col_offsets: np.ndarray
     perm: np.ndarray
@@ -44,12 +44,6 @@ class CSCMapping:
     @staticmethod
     def from_rowcol(rows, cols, N) -> CSCMapping:
         return CSCMapping(*precompute_csc_pattern(rows, cols, N), N)
-
-    def release_pattern(self) -> None:
-        """[Written by Claude] Frees indices and indptr (nnz and N+1 long) for an owner that keeps its own copy of
-        the pattern. scatter() still works, to_csc() no longer does."""
-        self.indices = None
-        self.indptr = None
 
     def scatter(self, data: np.ndarray) -> np.ndarray:
         """Sums the COO values into a CSC data array aligned with self.indices/self.indptr."""
@@ -66,6 +60,4 @@ class CSCMapping:
         return data_csc
 
     def to_csc(self, data: np.ndarray) -> csc_matrix:
-        if self.indices is None:
-            raise RuntimeError("This CSCMapping released its pattern (release_pattern) and can only scatter.")
         return csc_matrix((self.scatter(data), self.indices, self.indptr), shape=(self.N, self.N))

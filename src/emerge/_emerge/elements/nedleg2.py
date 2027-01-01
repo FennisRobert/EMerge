@@ -25,6 +25,7 @@ from ..const import MU0, C0
 from emsutil import Saveable
 from typing import Literal
 from .dofsets import DoFSet
+from ..curvature import quadratic_triangles, tri6_locate
 ## TODO: TEMPORARY SOLUTION FIX THIS
 
 
@@ -95,15 +96,30 @@ class FieldFunctionClass(Saveable):
         Fx, Fy, Fz = self.cs.in_global_basis(Fxl, Fyl, Fzl)
         return np.array([Fx, Fy, Fz]) * self.constant
 
+    # [Written by Claude]
+    def _to_straight(
+        self, xs: np.ndarray, ys: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """The points (2, n) in the straight triangles, which of them are in curved ones, their triangle and D there."""
+        xy = np.array([xs, ys], dtype=np.float64)
+        if self.tris.shape[0] == 3:
+            return xy, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros((0, 2, 2))
+        curved, tris, straight, D = tri6_locate(self.nodes[:2], self.tris, xy)
+        xy[:, curved] = straight
+        return xy, curved, tris, D
+
     def calcE_loc(
         self, xs: np.ndarray, ys: np.ndarray, usenan: bool = False
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         from ..compiled import MATHLIB
 
-        coordinates = np.array([xs, ys])
+        coordinates, curved, _, D = self._to_straight(xs, ys)
         vals = MATHLIB.ned2_tri_interp_full(
-            coordinates, self.field, self.tris, self.nodes, self.tri_to_field, self.dofcodes
+            coordinates, self.field, self.tris[:3], self.nodes, self.tri_to_field, self.dofcodes
         )
+        if curved.size > 0:
+            vals = np.array(vals)
+            vals[:2, curved] = np.einsum("nji,jn->in", np.linalg.inv(D), vals[:2, curved])
         if not usenan:
             vals = np.nan_to_num(vals)
         return vals
@@ -198,10 +214,14 @@ class FieldFunctionClass(Saveable):
         from ..compiled import MATHLIB
 
         xl, yl, zl = self.cs.in_local_cs(xs, ys, zs)
-        coordinates = np.array([xl, yl])
+        coordinates, curved, _, D = self._to_straight(xl, yl)
         gEzx, gEzy = MATHLIB.ned2_tri_interp_ezgrad(
-            coordinates, self.field, self.tris, self.nodes, self.tri_to_field, self.dofcodes
+            coordinates, self.field, self.tris[:3], self.nodes, self.tri_to_field, self.dofcodes
         )
+        if curved.size > 0:
+            gEz = np.array([gEzx, gEzy])
+            gEz[:, curved] = np.einsum("nji,jn->in", np.linalg.inv(D), gEz[:, curved])
+            gEzx, gEzy = gEz
         gEzx = np.nan_to_num(gEzx)
         gEzy = np.nan_to_num(gEzy)
         Fx, Fy, Fz = self.cs.in_global_basis(gEzx, gEzy, 0 * gEzy)
@@ -232,18 +252,21 @@ class FieldFunctionClass(Saveable):
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         from ..compiled import MATHLIB
 
-        coordinates = np.array([xs, ys])
+        coordinates, curved, tris, D = self._to_straight(xs, ys)
 
-        vals = MATHLIB.ned2_tri_interp_curl(
-            coordinates,
-            self.field,
-            self.tris,
-            self.nodes,
-            self.tri_to_field,
-            self.diadic,
-            self.beta,
-            self.dofcodes,
-        )
+        def curl(points: np.ndarray, tensor: np.ndarray) -> np.ndarray:
+            return MATHLIB.ned2_tri_interp_curl(
+                points, self.field, self.tris[:3], self.nodes, self.tri_to_field, tensor, self.beta, self.dofcodes,
+            )
+
+        vals = curl(coordinates, self.diadic)
+        if curved.size > 0:
+            # The curl transforms with D / det(D), with D = 1 along the direction of propagation
+            identity = np.repeat(np.eye(3, dtype=np.complex128)[:, :, None], self.tris.shape[1], axis=2)
+            curls = np.array(curl(coordinates[:, curved], identity))
+            curls[:2] = np.einsum("nij,jn->in", D, curls[:2])
+            vals = np.array(vals)
+            vals[:, curved] = np.einsum("ijn,jn->in", self.diadic[:, :, tris], curls) / np.linalg.det(D)
         if not usenan:
             vals = np.nan_to_num(vals)
         return vals
@@ -324,10 +347,22 @@ class NedelecLegrange2(FEMBasis, Saveable):
         self._field = self.fielddata(**kwargs)
         return self
 
+    # [Written by Claude]
+    def local_displacements(self) -> np.ndarray | None:
+        """The displacements (n_tris, 3, 3) of the edge midpoints in local coordinates, None if the face is not curved."""
+        if self.mesh.displacements is None:
+            return None
+        return np.ascontiguousarray(self.mesh.displacements @ self.cs._basis_inv.T)
+
+    # [Written by Claude]
+    def _local_geometry(self) -> tuple[np.ndarray, np.ndarray]:
+        """The nodes in local coordinates and the triangles, with 6 nodes each if the face is curved."""
+        return quadratic_triangles(self.local_nodes, self.mesh.tris, self.local_displacements())
+
     def interpolate_Ef(self, field: np.ndarray) -> FieldFunctionClass:
         """Generates the Interpolation function as a function object for a given coordiante basis and origin."""
         return FieldFunctionClass(
-            field, self.cs, self.local_nodes, self.mesh.tris, self.tri_to_field, "E", dofcodes=self.dofcodes
+            field, self.cs, *self._local_geometry(), self.tri_to_field, "E", dofcodes=self.dofcodes
         )
 
     def interpolate_Hf(
@@ -358,8 +393,7 @@ class NedelecLegrange2(FEMBasis, Saveable):
         return FieldFunctionClass(
             field,
             self.cs,
-            self.local_nodes,
-            self.mesh.tris,
+            *self._local_geometry(),
             self.tri_to_field,
             "H",
             urinv,

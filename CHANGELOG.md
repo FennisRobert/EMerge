@@ -1,5 +1,103 @@
 # Changelog
 
+## Unreleased — changes since 3.1.0
+
+### Changed behaviour
+
+- **Adaptive mesh refinement goes by the energy of the missing functions, for the electric and the magnetic part of the
+  error apart.** Every function of the next order gives the energy that it would take out of the error. The sums of both
+  parts are compared, and the larger one is refined first, because the two cancel in the S-parameters of a resonator.
+  Filters of narrow lines need far fewer tetrahedra: an edge-coupled microstrip filter reaches the same error with 20 to
+  45% of them, a patch antenna with 45 to 60%. Waveguide filters stay as they were. AMR therefore gives different meshes
+  than 3.1.0. FERRET-1 is still there as `compute_error_estimate`.
+
+### Bug fixes
+
+- **A port could lose its mode between the frequencies of a sweep.** A port face with several materials (microstrip,
+  coplanar line, dielectric waveguide) is solved at every frequency, and its modes are followed from one to the next.
+  Far below the frequencies computed before, the mode of a line was expected below cutoff. In a sweep from 0.1 to
+  10 GHz with 5 points, a `ModalPort` on FR4 microstrip therefore kept the mode of 2.6 GHz at 0.1 GHz: S21 was -2.5 dB
+  instead of -0.2 dB. A `WavePort` with more modes than lines could continue with a mode of the box, and so could any
+  port when the mean of the sweep was its middle frequency up to rounding. The port now compares all modes that the
+  solver finds with those it follows, also looks for the mode of a line at its last effective permittivity, and repeats
+  a step through its middle if a mode is missing. Modes close to their cutoff are found as well. Following the modes
+  takes less than half the time.
+- **Curved surfaces of thin conductors were flattened again.** The elements inside a conductor only fill its volume,
+  nothing is computed in them, but they still limited the curvature: in a tube wall about as thin as the sagitta of its
+  facets they would fold over. They no longer do, and stay straight themselves where they cannot follow the surface. In a
+  coax line between two PEC walls of 0.2 mm, 26% of the curved edges had lost their curvature and the field read zero at
+  many points next to the outer wall.
+
+## 3.1.0 — changes since 3.0.10
+
+### Changed behaviour
+
+- **New error indicator for adaptive mesh refinement (FERRET-1).** `adaptive_mesh_refinement` now selects the
+  tetrahedra to refine with a standard energy residual: the volume and charge residuals, the jumps of n×H and n·D
+  over the faces, and the violation of the boundary conditions on ports, absorbing boundaries (also second order),
+  impedance surfaces and lumped ports. The squares of all excitations are summed instead of taking the largest.
+  AMR therefore gives different meshes than 3.0.10. On a WR-90 inductive iris the S-parameter error at 20k
+  tetrahedra is about 5 times smaller. On a patch antenna, whose error sits in the charge at the metal edges, the
+  convergence is smoother but the error at equal mesh size was 2 to 4 times larger.
+
+- **Thick PCB copper grows away from the board** (#111). With `thick_traces=True` the copper of every layer was
+  extruded upwards, so a ground plane on the bottom layer filled part of the substrate. The bottom layer is now
+  extruded down, the top layer up as before, and inner layers are centered on their layer height. On a 0.46 mm
+  microstrip on 0.2 mm substrate with 35 µm copper, Z0 goes from 41.8 to 47.2 Ω. Models without copper on the
+  bottom or an inner layer do not change. `FileBasedPCB` follows the same rule.
+- **Lumped ports of a PCB with thick copper** end at the facing sides of the copper instead of at the layer height.
+
+### Performance
+
+- **Matrix assembly of the EM solver is 5 times faster for the first frequency and about 13 times for the next ones**,
+  with half the peak memory. For 207k tetrahedra (1.36M unknowns, 8 threads): 2.0 to 0.40 s, then 1.07 to 0.08 s per
+  frequency, and 12.5 to 6.8 GB. The element matrices are added directly to the sparsity pattern, without a list of
+  separate entries. The volume matrices are used again while the materials have the same values; before, any
+  conductor in the model caused a new volume assembly at every frequency. The sparsity pattern is unchanged, the same
+  for all frequencies and read-only, and the matrix does not depend on the number of threads.
+- **The error indicator of adaptive mesh refinement is 7 times faster** and no longer stores the fields on all faces.
+  For 207k tetrahedra and 4 excitations: 0.51 to 0.07 s with 8 threads, 6.6 to 0.9 s with one. The steps around it
+  are faster as well: collecting the materials on the faces for the port modes (0.47 to 0.06 s) and
+  the topology of the refined mesh (1.14 to 0.26 s). The results are the same.
+
+### New features
+
+- **Curved (second order) mesh elements.** Elements next to curved surfaces now follow the geometry instead of
+  flat facets, in the EM physics, its port modes and the far field. On the same mesh a coax line goes from 2% to
+  below 0.1% error in Z0 and a round cavity from 1.3% to 0.03% error in frequency. Only elements that touch a
+  curved material interface, outer wall or boundary condition are curved; the number of unknowns does not change.
+  Lumped ports and elements, absorbing, scattered-field and Floquet boundaries and periodic faces stay flat, as
+  does the 3D view. This is on by default: `model.settings.higher_order_elements = False` gives the old behaviour.
+- **`PCB(trace_direction=...)`** sets the side on which thick copper is extruded: 1 is up, 0 centered and -1 down.
+  Give one value per layer, starting at layer 0 (bottom), e.g. `trace_direction=(-1, 1, -1, 1)`, or one value for
+  all layers. `trace_direction=1` gives the old behaviour.
+
+### Bug fixes
+
+- **S-parameter curves of `run_adaptive_sweep` could stop halfway the frequency range on macOS.** When a frequency of
+  the dense grid was exactly a sampled one, `model_S` and `model_Smat` could return NaN for other, often all
+  higher, frequencies. The simulated data was not affected.
+- **The far field of conductors skipped part of the surface current.** The Stratton-Chu integral left out points
+  where E is below 0.1% of its maximum, also where H is large, as on PEC. The forward RCS of a PEC cylinder was up
+  to 30% too low. The criterion now includes H.
+- **Port modes with an anisotropic μ** used the tensor in global axes instead of the axes of the port.
+- **Two `ThinConductor` sheets one element apart** had too much loss (#120), about 20 to 35%. An element between the
+  sheets got the DoFs of the same side on both sheets, while it lies on opposite sides of them. The side is now
+  decided per edge and per face. The mesh topology for the CORVID solver had the same flaw, which only affected
+  its convergence.
+- **PCB lumped elements on a layer below the top layer** were drawn at the top of the board, not connected to their
+  trace. They are now at the height of the trace layer.
+- **Shunt elements of `lumped_element_from_sp`** take thick copper into account: they start at the face of the trace
+  copper, and their impedance is scaled to the real gap to the ground copper.
+- **The AMR error estimate used only the charge residual.** The field and its curl were evaluated with basis
+  functions that were not divided by the tet volume, so the current terms were negligible. The jumps over faces
+  also added the two sides instead of subtracting them for many faces, because the normals were oriented with
+  respect to the origin, and complex residuals were squared without conjugation.
+- **Evanescent modes of a `ModalPort` with a lossy substrate** were kept as candidates while the port modes are
+  followed over frequency, and logged with an impedance of many kΩ or an error about negative power. They were not
+  used in the simulation. They are now dropped, and the log states which mode every port uses at each frequency.
+- **AMR at several frequencies** used the conductor faces of the last frequency for all of them.
+
 ## 3.0.10 — changes since 3.0.9
 
 ### New features

@@ -8,6 +8,14 @@ use rayon::prelude::*;
 
 const LR: f64 = 0.001;
 
+/// [Written by Claude] The size sqrt(|E|² + |Z0 H|²) of every surface sample, to skip those that do not contribute.
+/// Both fields count: on a conductor E is almost zero while H is the surface current.
+pub fn sample_magnitudes(ein: &ArrayView2<c64>, hin: &ArrayView2<c64>) -> Vec<f64> {
+    (0..ein.ncols())
+        .map(|i| (0..3).map(|c| ein[[c, i]].norm_sqr() + (Z0 * hin[[c, i]]).norm_sqr()).sum::<f64>().sqrt())
+        .collect()
+}
+
 /// Far field E and H (3, N) in directions tpout = (theta, phi) from surface fields Ein/Hin at points vis with weighted normals wns.
 pub fn stratton_chu_ff(
     ein: &ArrayView2<c64>,
@@ -19,11 +27,9 @@ pub fn stratton_chu_ff(
 ) -> (Array2<c64>, Array2<c64>) {
     crate::pool::install(|| {
         let ns = ein.shape()[1];
-        let emag: Vec<f64> = (0..ns)
-            .map(|i| (ein[[0, i]].norm().powi(2) + ein[[1, i]].norm().powi(2) + ein[[2, i]].norm().powi(2)).sqrt())
-            .collect();
-        let elevel = emag.iter().cloned().fold(f64::NEG_INFINITY, f64::max) * LR;
-        let ids: Vec<usize> = (0..ns).filter(|&i| emag[i] > elevel).collect();
+        let mag = sample_magnitudes(ein, hin);
+        let level = mag.iter().cloned().fold(f64::NEG_INFINITY, f64::max) * LR;
+        let ids: Vec<usize> = (0..ns).filter(|&i| mag[i] > level).collect();
 
         let n = tpout.shape()[1];
         let rx: Vec<f64> = (0..n).map(|p| tpout[[0, p]].sin() * tpout[[1, p]].cos()).collect();
@@ -129,13 +135,11 @@ pub fn stratton_chu_nf(
 ) -> (Array2<c64>, Array2<c64>) {
     crate::pool::install(|| {
         let ns = ein.shape()[1];
-        let emag: Vec<f64> = (0..ns)
-            .map(|i| (ein[[0, i]].norm().powi(2) + ein[[1, i]].norm().powi(2) + ein[[2, i]].norm().powi(2)).sqrt())
-            .collect();
-        let elevel = emag.iter().cloned().fold(f64::NEG_INFINITY, f64::max) * LR;
+        let mag = sample_magnitudes(ein, hin);
+        let level = mag.iter().cloned().fold(f64::NEG_INFINITY, f64::max) * LR;
 
         let src: Vec<NfSource> = (0..ns)
-            .filter(|&j| emag[j] > elevel)
+            .filter(|&j| mag[j] > level)
             .map(|j| {
                 let (ex, ey, ez) = (ein[[0, j]], ein[[1, j]], ein[[2, j]]);
                 let (hx, hy, hz) = (hin[[0, j]], hin[[1, j]], hin[[2, j]]);

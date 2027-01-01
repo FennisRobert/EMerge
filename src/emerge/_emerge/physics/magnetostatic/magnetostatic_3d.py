@@ -292,7 +292,7 @@ class Magnetostatic3D(GenericPhysics3D):
         Returns:
             MSData: The magnetostatic dataset
         """
-        from ..microwave.assembly.emr_microwave import tet_mass_stiffness_matrices
+        from ..microwave.assembly.emr_microwave import tet_mass_stiffness_matrices_subdom
         from emr import magnetostatic_source
 
         t0 = time.time()
@@ -325,7 +325,9 @@ class Magnetostatic3D(GenericPhysics3D):
         er[0, 0, :] = er[1, 1, :] = er[2, 2, :] = 1.0
 
         # --- Matrices: K = ∫ μr⁻¹ ∇×N_i · ∇×N_j, M = ∫ N_i · N_j
-        dataK, dataM, cscmap = tet_mass_stiffness_matrices(field, er, ur, np.zeros((0,), dtype=np.int64))
+        dataK, dataM, cscmap = tet_mass_stiffness_matrices_subdom(
+            field, er, ur, np.arange(field.mesh.n_tets), np.zeros((0,), dtype=np.int64)
+        )
         K = csc_matrix(cscmap.to_csc(dataK).real)
         M = csc_matrix(cscmap.to_csc(dataM).real)
         L = float(np.linalg.norm(np.ptp(mesh.nodes, axis=1)))

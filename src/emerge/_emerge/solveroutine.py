@@ -628,6 +628,7 @@ class SolveRoutine:
         direct: bool | None = None,
         keep_evanescent: bool = True,
         descending: bool = False,
+        every: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, SolveReport]:
         """Find the boundary modes A x = λ B x (λ = -β²) of a port face closest to a list of shifts.
 
@@ -642,6 +643,7 @@ class SolveRoutine:
             keep_evanescent (bool, optional): Keep modes with β² <= 0. Defaults to True.
             descending (bool, optional): Return the nmodes modes with the largest β² instead of those closest to
                 the shifts. Defaults to False.
+            every (bool, optional): Return all valid modes found, the closest to the shifts first. Defaults to False.
 
         Returns:
             tuple[np.ndarray, np.ndarray, SolveReport]: The eigenvalues, the eigenvectors and the solve report
@@ -655,7 +657,8 @@ class SolveRoutine:
 
         start = time.time()
         eigen_values, eigen_modes = solver.eig(
-            Asel, Bsel, nmodes, shifts, kmax2, direct=direct, keep_evanescent=keep_evanescent, descending=descending
+            Asel, Bsel, nmodes, shifts, kmax2, direct=direct, keep_evanescent=keep_evanescent, descending=descending,
+            every=every,
         )
         return (
             eigen_values,

@@ -1486,25 +1486,41 @@ class Microwave3D(GenericPhysics3D):
                      f"{k0 * 299792458 / (2 * np.pi) / 1e9:.3f} GHz")
 
     # [Written by Claude]
-    def _track_port_step(self, port: ModalPort, freq: float) -> None:
+    def _track_port_step(self, port: ModalPort, freq: float, halvings: int = 2) -> None:
         """Solves the modes of a port at freq around the β² it predicts from the nearest solved frequencies, and
         matches them to the tracked modes (ModalPort._continue_tracks).
 
-        A ModalPort only holds propagating modes: if a tracked mode is (predicted) below cutoff at freq, the port
-        keeps the modes of the nearest frequency, whose β decays there (PortMode.beta_at).
+        The first prediction only knows the mean εr·μr of the port face, and far from it the solver finds other modes.
+        If a tracked mode is not among them, the step is repeated through its middle, at most halvings times one inside
+        the other. A mode continues a tracked one with an overlap of more than one half: modes are orthogonal, so there
+        is only one.
+
+        A ModalPort only holds propagating modes: if a tracked mode is below cutoff at freq, the port keeps the modes
+        of the nearest frequency, whose β decays there (PortMode.beta_at). The prediction alone does not decide this: β²
+        is a convex function of k0², so below the computed frequencies its secant is too low. The mode is searched, but
+        no more at the frequencies below one where it was not found.
         """
         N = len(port._tracks)
         k0 = 2 * np.pi * freq / 299792458
         preds = port._predict_beta2(k0)
+        lines = port._predict_line_beta2(k0, preds)
         modal = not isinstance(port, WavePort)
-        if not (modal and np.any(np.real(preds) <= 0)):
-            # N modes asked: the Arnoldi solve around the predictions returns every valid mode of its N + 6 vectors,
-            # which are the candidates of the matching. Asking 2N + 4 made it solve 2N + 10 vectors and, where fewer
-            # valid modes exist near the predictions (a single mode microstrip port), a second, wider solve: the
-            # port modes of a fast sweep over 1001 frequencies took 70 s longer, with the same tracks.
-            self.modal_analysis(port, N, direct=False, freq=freq, neff2_shifts=list(np.real(preds) / k0**2))
+        cutoff = modal and bool(np.any(np.real(preds) <= 0))
+        near = min(port.available_modes, key=lambda k: abs(k - k0))
+        if not (cutoff and k0 < near and near not in port._tracks[0]):
+            # N modes asked: the candidates are all valid modes among the N + 6 vectors of the Arnoldi solve (follow).
+            # Asking for more makes this solve larger and, where fewer modes exist near the predictions, adds others.
+            shifts = lines if modal else np.concatenate([preds, lines[lines != preds]])
+            self.modal_analysis(port, N, direct=False, freq=freq, neff2_shifts=list(np.real(shifts) / k0**2),
+                                follow=0.5 if halvings > 0 or cutoff else 0.0)
             if len(port.available_modes.get(k0, [])) >= N:
                 port._continue_tracks(k0, preds)
+                return
+            if halvings > 0:
+                port._discard_modes_at(k0)
+                start = min(port.solved_frequencies, key=lambda f: abs(f - freq))
+                self._track_port_step(port, float(np.sqrt((start**2 + freq**2) / 2)), halvings - 1)
+                self._track_port_step(port, freq, halvings - 1)
                 return
             if not modal:
                 raise SimulationError(f"{port}: lost track of the port modes at {freq / 1e9:.3f} GHz.")
@@ -2088,6 +2104,7 @@ class Microwave3D(GenericPhysics3D):
         target_neff: float | None = None,
         freq: float | None = None,
         neff2_shifts: list[float] | None = None,
+        follow: float | None = None,
     ) -> int:
         """Execute a modal analysis on a given ModalPort boundary condition.
 
@@ -2113,6 +2130,9 @@ class Microwave3D(GenericPhysics3D):
                 neff² = β²/k0² (negative for evanescent modes, np.inf for the largest εr·μr of the port face)
                 instead of around target_kz. Evanescent modes are kept. Used by the mode tracking of WavePort.
                 Defaults to None.
+            follow (float | None, optional): Keep, of all modes found around neff2_shifts, those that continue the
+                tracked modes of the port with at least this overlap (ModalPort._pick_candidates), instead of the
+                closest nmodes. Defaults to None.
 
         Returns:
             int: The number of modes found (propagating modes only for a ModalPort)
@@ -2244,8 +2264,12 @@ class Microwave3D(GenericPhysics3D):
             lam_shifts = [-(kmax2 if np.isinf(n2) else n2 * k0**2) for n2 in neff2_shifts]
             eigen_values, eigen_modes, report = self.solveroutine.eig_boundary(
                 Amatrix, Bmatrix, solve_ids, nmodes, lam_shifts, kmax2, direct,
-                descending=bool(np.any(np.isinf(neff2_shifts))),
+                descending=bool(np.any(np.isinf(neff2_shifts))), every=follow is not None,
             )
+            if follow is not None:
+                is_xy = np.flatnonzero(solve_ids < nlf.n_xy)
+                keep = port._pick_candidates(k0, -eigen_values, eigen_modes[is_xy], solve_ids[is_xy], follow)
+                eigen_values, eigen_modes = eigen_values[keep], eigen_modes[:, keep]
 
         logger.debug(f"Eigenvalues: {np.sqrt(-eigen_values)} rad/m")
 
@@ -2362,7 +2386,9 @@ class Microwave3D(GenericPhysics3D):
                     if mode_type != "TEM":
                         logger.debug(f".. Treating the {mode_type} mode as quasi-TEM (modetype='TEM').")
                         mode_type = "TEM"
-                elif port.forced_modetype != mode_type:
+                elif port.forced_modetype != mode_type and follow is None:
+                    # A mode that is followed was selected at the reference frequency. Its type may change on the way:
+                    # Ez and Hz of a microstrip mode rise with frequency.
                     logger.debug(
                         f".. Ignoring port mode({mode_type}) because its not a {port.forced_modetype} mode."
                     )
@@ -2536,7 +2562,7 @@ class Microwave3D(GenericPhysics3D):
                 logger.opt(exception=err).warning(
                     f"{port}: refined port impedance failed ({err}); keeping Z0 of the 3D mesh.")
         found = len(port.available_modes.get(k0, []))
-        if found == 0 and not isinstance(port, WavePort):
+        if found == 0 and follow is None and not isinstance(port, WavePort):
             logger.warning(f"Port {port.port_number}: no propagating mode at {freq / 1e9:.4g} GHz.")
         if n_evanescent:
             logger.debug(f"Port {port.port_number}: ignored {n_evanescent} evanescent mode(s), not used by a ModalPort.")

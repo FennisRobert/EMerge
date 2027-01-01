@@ -994,6 +994,7 @@ class WavePort(ModalPort, Saveable):
     _texture: str = "tex5.png"
     _name: str = "WavePort"
     dim: int = 2
+    absorb_rest: bool = False
 
     def __init__(
         self,
@@ -1005,6 +1006,7 @@ class WavePort(ModalPort, Saveable):
         impedance_definition: Literal["PV", "PI", "VI"] = "PV",
         modetype: Literal["TE", "TM", "TEM", "any"] | None = None,
         assume_homogeneous: bool = False,
+        absorb_rest: bool = False,
     ):
         """A wave port that absorbs and excites each of its modes with the mode's own propagation constant.
 
@@ -1028,6 +1030,14 @@ class WavePort(ModalPort, Saveable):
         On a homogeneous, lossless and non-dispersive port face the modes are solved once at the highest
         frequency and scaled analytically to the other frequencies instead of followed by solving.
 
+        A field that is not one of the port modes meets a magnetic wall at the port and is reflected. That is right
+        as long as the port has all modes that propagate. An open line has more: a bend, a taper or a splitter of a
+        dielectric waveguide radiates, and what it radiates along the line also arrives at the port. With
+        absorb_rest the port absorbs the field that is left without its modes as an absorbing boundary of first
+        order (γ = j k0 √(εr/μr) of the material at the port). The port modes do not notice it: they are absorbed
+        and excited as before, and the absorbed rest is missing in the S-parameters like any radiated power. Place
+        the port away from a discontinuity then, because modes below cutoff lose power in it too.
+
         Args:
             face (FaceSelection | GeoSurface): The port mode face
             port_number (int): The port number as an integer
@@ -1041,6 +1051,8 @@ class WavePort(ModalPort, Saveable):
                 None or "any" accepts all modes. Defaults to None.
             assume_homogeneous (bool, optional): Treat the port face as homogeneous without checking its
                 materials, see .assume_homogeneous(). Defaults to False.
+            absorb_rest (bool, optional): Absorb the fields that are not one of the port modes, instead of
+                reflecting them. Defaults to False.
         """
         super().__init__(
             face,
@@ -1059,6 +1071,20 @@ class WavePort(ModalPort, Saveable):
         self._tracks: list[dict] = []
         # Per frequency the field overlap (CMAC) of each mode with the mode at the previous frequency
         self._track_quality: dict[float, np.ndarray] = {}
+        self.absorb_rest = absorb_rest
+
+    def rest_gamma(self, k0: float, er: np.ndarray) -> np.ndarray:
+        """The Robin coefficient γ = j k0 √(εr/μr) for the fields that are not a mode of the port (absorb_rest).
+
+        Args:
+            k0 (float): The free space wavenumber
+            er (np.ndarray): The relative permittivity at the port, one value per triangle
+
+        Returns:
+            np.ndarray: γ of every triangle
+        """
+        # The tiny loss selects the decaying field in a metal without loss (εr < 0)
+        return 1j * k0 * np.sqrt(er * self.get_modes(k0)[0].urinv_t() - 1e-12j)
 
     def _check_mode_betas(self) -> None:
         """Modes with different propagation constants are supported by this port."""

@@ -525,6 +525,11 @@ class Assembler:
                     logger.debug("    - Assembling dense Wave Port Boundary Condition of all port modes.")
                     modes = bc.get_modepf_kappa_all(K0, *field.face_geometry(tri_ids))
                     values, wpbc_bvec = assemble_wpbc_multimode(field, tri_ids, system.wave_port_dofs(bc), modes, K0)
+                    if bc.absorb_rest:
+                        from .wpbc_multimode import add_rest_absorption
+                        add_rest_absorption(
+                            values, field, tri_ids, system.wave_port_dofs(bc), bc, modes, K0, er, system.tets
+                        )
                     system.add_wave_port_term(out, bc, values, scale)
                 elif isinstance(bc, FloquetPort):
                     # [Written by Claude] Robin term with γ_r plus the dense projection on the Floquet modes

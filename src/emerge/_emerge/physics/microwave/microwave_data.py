@@ -941,10 +941,10 @@ class MWField(Saveable):
         return ehfield
 
     def _solution_quality(self, faces: "FaceResidualData") -> tuple[np.ndarray, np.ndarray]:
-        """The error indicator and the longest edge of every tetrahedron, see compute_error_estimate."""
-        from .adaptive_mesh import compute_error_estimate
+        """The error indicator and the longest edge of every tetrahedron, see compute_balanced_estimate."""
+        from .adaptive_mesh import compute_balanced_estimate
 
-        return compute_error_estimate(self, faces)
+        return compute_balanced_estimate(self, faces)
 
     def integrate(self, surface: FaceSelection, gqo: int = 4) -> EHField:
         """Interpolate the field at the Gauss quadrature points of a surface (deprecated, use int_surf).

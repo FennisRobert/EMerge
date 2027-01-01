@@ -21,6 +21,7 @@ from typing import Callable, Sequence
 from .microwave_data import MWField
 from .assembly.emr_microwave import assemble_robin_bc_bvec
 from .assembly.system_pattern import bc_has_abc2_term, bc_has_matrix_term
+from .assembly.wpbc_multimode import assembled_side, rest_projection
 from .bcs import BoundaryCondition, FloquetPort, PortBC, RobinBC, WavePort
 from ...const import C0, MU0
 from ...mth.integrals import gaus_quad_tri
@@ -178,6 +179,8 @@ class FaceResidualData:
                 self._projections.append((tri_ids, profile, -1.0 / (1j * C0 * k0 * MU0 * kappa) * overlap))
                 if excited:
                     self._sources.append((tri_ids, -2 * profile, number))
+            if bc.absorb_rest:
+                self._add_rest_absorption(bc, tri_ids, modes, er)
             return
 
         if bc_has_matrix_term(bc):
@@ -196,6 +199,21 @@ class FaceResidualData:
         if excited:
             for number, Ufunc in bc._iter_modes(k0):
                 self._sources.append((tri_ids, self._evaluate(Ufunc, tri_ids), number))
+
+    def _add_rest_absorption(self, port: WavePort, tri_ids: np.ndarray, modes: list, er: np.ndarray) -> None:
+        """Adds the term of a WavePort with absorb_rest, see add_rest_absorption in assembly/wpbc_multimode.py.
+
+        With P E = E_t - Σ_m a_m(E) e_m it is γ P E - Σ_m w_m ∫γ e_m·P E dS / ∫e_m·w_m dS.
+        """
+        gamma = port.rest_gamma(self.k0, er[assembled_side(self.mesh, tri_ids, self.active)])
+        self.gamma[tri_ids] += gamma
+        amplitudes, overlaps, products = rest_projection(self.basis, tri_ids, port, modes, gamma, self.k0)
+        rests = overlaps - amplitudes @ products
+        for m, (mode, (_, mode_profile, kappa)) in enumerate(zip(port.get_modes(self.k0), modes)):
+            e_m = self._evaluate(mode.E_function.calcExy, tri_ids)
+            w_m = self._evaluate(mode_profile, tri_ids) / (-1j * C0 * self.k0 * MU0 * kappa)
+            self._projections.append((tri_ids, -gamma * e_m, amplitudes[:, m]))
+            self._projections.append((tri_ids, -w_m, rests[:, m]))
 
     def _evaluate(self, function: Callable, tri_ids: np.ndarray) -> np.ndarray:
         """A global vector function at the face quadrature points of the triangles, as (3, NQ, n_tris)."""

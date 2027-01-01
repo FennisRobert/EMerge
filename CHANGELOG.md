@@ -11,6 +11,14 @@
   45% of them, a patch antenna with 45 to 60%. Waveguide filters stay as they were. AMR therefore gives different meshes
   than 3.1.0. FERRET-1 is still there as `compute_error_estimate`.
 
+### New features
+
+- **`WavePort(absorb_rest=True)`** absorbs the fields that are not one of its modes, with the first order absorbing
+  condition of the material at the port. Without it they are reflected, so that a port on an open line needs many
+  modes: behind a bend, a taper or a splitter of a dielectric waveguide a part of the radiated light runs along the
+  line and arrives at the port too. Now the modes that are of interest are enough. They are absorbed and excited as
+  before, the matrix keeps its size and pattern, and nothing changes for ports without the option.
+
 ### Bug fixes
 
 - **A port could lose its mode between the frequencies of a sweep.** A port face with several materials (microstrip,

@@ -38,6 +38,7 @@ Not part of this work (your own uncommitted edits): `examples/demo3_coupled_line
   - Accepts evanescent modes (`try_add_mode`).
   - Per-mode `get_beta`/`portZ0`/`is_propagating`.
   - Excitation `get_Uinc`, `get_modepf_kappa_all` for the dense WPBC, and the S-parameter projection on γ_m e_tm + ∇e_zm (`sparam_projection`).
+  - `absorb_rest`: a first order absorbing condition (`rest_gamma`) for the field that is left without the port modes. Off by default: that field meets a magnetic wall.
   - Mode set and tracking logic: `_has_mode_set`, `_fix_mode_set` (selection at f_max, degeneracy warning, alignment vectors), `_predict_beta2` (secant in k0²), `_continue_tracks` (CMAC + Hungarian assignment, phase alignment).
   - `solved_frequencies` property.
   - The `_scalable`, `_k0_ref` and `_mode_basis` attributes of the homogeneous path.
@@ -88,6 +89,7 @@ Not part of this work (your own uncommitted edits): `examples/demo3_coupled_line
 ### `physics/microwave/assembly/`
 - `wpbc_multimode.py` (new, from hertzon):
   - `assemble_wpbc_multimode`: one rank-1 WPBC term per WavePort mode.
+  - `add_rest_absorption`: for a WavePort with `absorb_rest` the term ∫γ (P N_i)·(P N_j) dS, where P takes the port modes out of the tangential field (`rest_projection`).
   - `assemble_floquet_port`: Hermitian rank-1 term (γ_i − γ_r)/N_i · G_i G_iᴴ per Floquet basis mode, plus the excitations.
 - `assembler.py`: `WavePort` → dense multi-mode block; `FloquetPort` → Robin term (γ_r) plus the dense projection block. The single-mode `assemble_wpbc` path for `WavePortIH` is gone.
 - `system_pattern.py`: the dense block pattern is registered for `WavePort` and `FloquetPort`. A `FloquetPort` also keeps its Robin term.

@@ -922,7 +922,15 @@ class Microwave3D(GenericPhysics3D):
         keep = (used & ~straight_edges)[mesh.curved_edges]
         if not np.any(keep):
             return
-        self.basis.curved = CurvedGeometry(mesh, mesh.curved_edges[keep], mesh.curved_displacements[:, keep])
+        # The tets that the assembly leaves out at every frequency
+        cond = np.zeros((3, 3, mesh.n_tets), dtype=np.complex128)
+        for mat, centers, ids in self.mat_assy.iter_materials():
+            if not mat.frequency_dependent:
+                cond = mat.cond(1e9, cond, centers, ids)
+        conductors = self.assembler._find_conductor_tets(self.basis, self.bc.boundary_conditions, cond)
+        self.basis.curved = CurvedGeometry(
+            mesh, mesh.curved_edges[keep], mesh.curved_displacements[:, keep], conductors
+        )
         logger.info(f"Using {self.basis.curved.tets.size:,} curved elements (of {mesh.n_tets:,}).")
 
     def _check_meshed(self) -> None:
